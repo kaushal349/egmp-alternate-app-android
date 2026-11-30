@@ -151,6 +151,8 @@ fun BluewinkApp(viewModel: CarViewModel = viewModel()) {
                     onStartClimate = { viewModel.sendClimateOn(it) },
                     onStopClimate = { viewModel.sendClimateOff() },
                     onSetChargeLimit = { viewModel.sendSetChargeLimit(it) },
+                    onFlashLights = { viewModel.sendFlashLights() },
+                    onHornAndLights = { viewModel.sendHornAndLights() },
                     onClearFeedback = { viewModel.clearCommandFeedback() },
                 )
             }

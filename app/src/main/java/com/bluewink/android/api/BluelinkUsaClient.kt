@@ -154,6 +154,8 @@ class BluelinkUsaClient(
     override suspend fun sendClimateOn(request: ClimateRequest): CommandResult = climateOnInternal(request, retryWithoutSeat = false)
     override suspend fun sendClimateOff(): CommandResult = climateOffInternal()
     override suspend fun sendSetChargeLimit(limit: ChargeLimit): CommandResult = setChargeLimitInternal(limit)
+    override suspend fun sendFlashLights(): CommandResult = hazardLightsInternal(withHorn = false)
+    override suspend fun sendHornAndLights(): CommandResult = hazardLightsInternal(withHorn = true)
 
     private fun baseHeaders(): Map<String, String> = mapOf(
         "origin" to "https://api.telematics.hyundaiusa.com",
@@ -370,6 +372,26 @@ class BluelinkUsaClient(
         val rawOdometer = maxOf(statusOdo, carOdo)
         val convertedOdometer = ApiUtils.convertDistance(rawOdometer, apiDistanceUnit, config.distanceUnit)
 
+        val doorOpenObj = status["doorOpen"]?.asObj()
+        val anyDoorOpen = doorOpenObj != null && (
+            doorOpenObj.boolOrFalse("frontLeft") ||
+                doorOpenObj.boolOrFalse("frontRight") ||
+                doorOpenObj.boolOrFalse("backLeft") ||
+                doorOpenObj.boolOrFalse("backRight")
+            )
+        val hoodOpen = status.boolOrFalse("hoodOpen")
+        val trunkOpen = status.boolOrFalse("trunkOpen")
+        val tireLampObj = status["tirePressureLamp"]?.asObj()
+        val tireWarning = tireLampObj != null && (
+            tireLampObj.boolOrFalse("tirePressureLampAll") ||
+                tireLampObj.boolOrFalse("tirePressureLampFL") ||
+                tireLampObj.boolOrFalse("tirePressureLampFR") ||
+                tireLampObj.boolOrFalse("tirePressureLampRL") ||
+                tireLampObj.boolOrFalse("tirePressureLampRR")
+            )
+        val washerFluidLow = status.boolOrFalse("washerFluidStatus")
+        val engineOn = status.boolOrFalse("engine")
+
         val evStatus = status["evStatus"]?.asObj()
         if (evStatus == null) {
             return BluelinkStatus(
@@ -387,6 +409,12 @@ class BluelinkUsaClient(
                 odometer = convertedOdometer,
                 location = location ?: cachedStatus?.location,
                 chargeLimit = cachedStatus?.chargeLimit,
+                hoodOpen = hoodOpen,
+                trunkOpen = trunkOpen,
+                anyDoorOpen = anyDoorOpen,
+                tirePressureWarning = tireWarning,
+                washerFluidLow = washerFluidLow,
+                engineOn = engineOn,
             )
         }
 
@@ -452,12 +480,19 @@ class BluelinkUsaClient(
             odometer = convertedOdometer,
             location = location ?: cachedStatus?.location,
             chargeLimit = parsedChargeLimit,
+            hoodOpen = hoodOpen,
+            trunkOpen = trunkOpen,
+            anyDoorOpen = anyDoorOpen,
+            tirePressureWarning = tireWarning,
+            washerFluidLow = washerFluidLow,
+            engineOn = engineOn,
         )
     }
 
     private suspend fun pollForCommandCompletion(
         transactionId: String,
         maxPolls: Int = MAX_COMPLETION_POLLS,
+        serviceType: String = "REMOTE_POLL",
     ): CommandResult {
         val current = session ?: return CommandResult(isSuccess = false)
         repeat(maxPolls + 1) {
@@ -467,7 +502,7 @@ class BluelinkUsaClient(
                 extraHeaders = carHeaders() + mapOf(
                     "tid" to transactionId,
                     "login_id" to config.auth.username,
-                    "service_type" to "REMOTE_POLL",
+                    "service_type" to serviceType,
                 ),
             )
             val statusStr = resp.jsonObject()?.str("status")
@@ -636,6 +671,33 @@ class BluelinkUsaClient(
         }
         val detail = extractErrorDetail(resp)
         throw IllegalStateException("Failed to send charge limit command (HTTP ${resp.code}$detail)")
+    }
+
+    private suspend fun hazardLightsInternal(withHorn: Boolean): CommandResult {
+        val current = session ?: throw IllegalStateException("No vehicle selected")
+        val actionLabel = if (withHorn) "horn & lights" else "flash lights"
+        val payload = buildJsonObject {
+            put("userName", config.auth.username)
+            put("vin", current.car.vin)
+        }.toString()
+        val resp = executeRequest(
+            path = if (withHorn) "ac/v2/rcs/rhl/hnl" else "ac/v2/rcs/rhl/light",
+            method = "POST",
+            body = payload,
+            extraHeaders = carHeaders(),
+        )
+        if (resp.code == 200) {
+            val tid = extractTransactionId(resp)
+            if (!tid.isNullOrBlank()) {
+                return pollForCommandCompletion(
+                    transactionId = tid,
+                    serviceType = if (withHorn) "HORN_AND_LIGHTS" else "LIGHTS_ONLY",
+                )
+            }
+            return CommandResult(isSuccess = true, status = current.status)
+        }
+        val detail = extractErrorDetail(resp)
+        throw IllegalStateException("Failed to send $actionLabel command (HTTP ${resp.code}$detail)")
     }
 
     private suspend fun fetchLocation(@Suppress("UNUSED_PARAMETER") vehicleId: String): VehicleLocation? {

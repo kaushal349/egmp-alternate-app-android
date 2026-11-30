@@ -241,6 +241,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun sendStopCharge() = runCommand("Stop Charge") { it.sendStopCharge() }
     fun sendClimateOff() = runCommand("Stop Climate") { it.sendClimateOff() }
     fun sendSetChargeLimit(limit: ChargeLimit) = runCommand("Set Charge Limit") { it.sendSetChargeLimit(limit) }
+    fun sendFlashLights() = runCommand("Flash Lights") { it.sendFlashLights() }
+    fun sendHornAndLights() = runCommand("Horn & Lights") { it.sendHornAndLights() }
 
     fun sendClimateOn(request: ClimateRequest) {
         storage.saveClimateSettings(_uiState.value.climateSettings)

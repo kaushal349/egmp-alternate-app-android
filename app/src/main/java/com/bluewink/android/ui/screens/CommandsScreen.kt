@@ -21,9 +21,11 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.EvStation
+import androidx.compose.material.icons.rounded.Highlight
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerOff
 import androidx.compose.material.icons.rounded.Remove
@@ -56,7 +58,6 @@ import androidx.compose.ui.unit.dp
 import com.bluewink.android.model.ChargeLimit
 import com.bluewink.android.model.ClimateRequest
 import com.bluewink.android.model.ClimateSettings
-import com.bluewink.android.model.Region
 import com.bluewink.android.model.SeatClimateOption
 import com.bluewink.android.model.TempUnit
 import com.bluewink.android.viewmodel.CarUiState
@@ -81,6 +82,8 @@ fun CommandsScreen(
     onStartClimate: (ClimateRequest) -> Unit,
     onStopClimate: () -> Unit,
     onSetChargeLimit: (ChargeLimit) -> Unit,
+    onFlashLights: () -> Unit = {},
+    onHornAndLights: () -> Unit = {},
     onClearFeedback: () -> Unit = {},
 ) {
     if (!state.isConnected) {
@@ -118,7 +121,7 @@ fun CommandsScreen(
     val minTemp = if (tempUnit == TempUnit.F) 62.0 else 17.0
     val maxTemp = if (tempUnit == TempUnit.F) 82.0 else 27.0
     val tempStep = if (tempUnit == TempUnit.F) 1.0 else 0.5
-    val supportsSeats = state.config.auth.region != Region.INDIA
+    val supportsSeats = true
 
     // Sync sliders with live car charge limits whenever status updates
     var acLimit by remember { mutableFloatStateOf((state.status?.chargeLimit?.acPercent ?: 80).toFloat()) }
@@ -198,6 +201,35 @@ fun CommandsScreen(
                 shape = RoundedCornerShape(18.dp),
             ) {
                 CommandButtonContent(Icons.Rounded.LockOpen, "Unlock", state.activeCommand == "Unlock")
+            }
+        }
+
+        // Find Vehicle (Hazard Lights / Horn & Lights)
+        SectionHeader("FIND VEHICLE")
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            FilledTonalButton(
+                onClick = onFlashLights,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(56.dp),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                CommandButtonContent(Icons.Rounded.Highlight, "Flash Lights", state.activeCommand == "Flash Lights")
+            }
+            OutlinedButton(
+                onClick = onHornAndLights,
+                enabled = !isBusy,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(56.dp),
+                shape = RoundedCornerShape(18.dp),
+            ) {
+                CommandButtonContent(
+                    Icons.Rounded.NotificationsActive,
+                    "Horn & Lights",
+                    state.activeCommand == "Horn & Lights",
+                )
             }
         }
 

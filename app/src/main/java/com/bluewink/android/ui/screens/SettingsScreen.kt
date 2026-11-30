@@ -58,13 +58,11 @@ import androidx.compose.ui.unit.dp
 import com.bluewink.android.model.AppConfig
 import com.bluewink.android.model.AppTheme
 import com.bluewink.android.model.AuthConfig
-import com.bluewink.android.model.AuthMethod
 import com.bluewink.android.model.DarkModePreference
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.Manufacturer
 import com.bluewink.android.model.Region
 import com.bluewink.android.model.TempUnit
-import com.bluewink.android.model.getAuthMethod
 import com.bluewink.android.ui.theme.themeSwatchColor
 import com.bluewink.android.viewmodel.CarUiState
 
@@ -80,12 +78,9 @@ fun SettingsScreen(
     onUpdateTheme: (AppTheme, DarkModePreference) -> Unit,
     onResetAll: () -> Unit,
 ) {
-    var manufacturer by remember { mutableStateOf(state.config.manufacturer) }
-    var region by remember { mutableStateOf(state.config.auth.region) }
     var username by remember { mutableStateOf(state.config.auth.username) }
     var password by remember { mutableStateOf(state.config.auth.password) }
     var pin by remember { mutableStateOf(state.config.auth.pin) }
-    var refreshToken by remember { mutableStateOf(state.config.auth.refreshToken) }
     var vin by remember { mutableStateOf(state.config.vin.orEmpty()) }
     var tempUnit by remember { mutableStateOf(state.config.tempUnit) }
     var distanceUnit by remember { mutableStateOf(state.config.distanceUnit) }
@@ -97,13 +92,10 @@ fun SettingsScreen(
     var validationError by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
 
-    LaunchedEffect(state.config.auth, state.config.manufacturer, state.config.vin) {
-        manufacturer = state.config.manufacturer
-        region = state.config.auth.region
+    LaunchedEffect(state.config.auth, state.config.vin) {
         username = state.config.auth.username
         password = state.config.auth.password
         pin = state.config.auth.pin
-        refreshToken = state.config.auth.refreshToken
         vin = state.config.vin.orEmpty()
     }
 
@@ -113,8 +105,6 @@ fun SettingsScreen(
         appTheme = state.config.theme
         darkMode = state.config.darkMode
     }
-
-    val authMethod = getAuthMethod(manufacturer, region)
 
     Column(
         modifier = Modifier
@@ -182,95 +172,54 @@ fun SettingsScreen(
             }
         }
 
-        // Connection card
+        // Connection card (Hyundai USA)
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
         ) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("CONNECTION", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Text("HYUNDAI USA (BLUELINK)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
 
-                Text("Manufacturer", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Manufacturer.entries.forEach { m ->
-                        FilterChip(
-                            selected = manufacturer == m,
-                            onClick = {
-                                manufacturer = m
-                                validationError = null
-                            },
-                            label = { Text(m.label) },
-                        )
-                    }
-                }
-
-                Text("Region", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Region.entries.forEach { r ->
-                        FilterChip(
-                            selected = region == r,
-                            onClick = {
-                                region = r
-                                validationError = null
-                                if (r == Region.USA && !state.isConnected) {
-                                    tempUnit = TempUnit.F
-                                    distanceUnit = DistanceUnit.MI
-                                }
-                            },
-                            label = { Text(r.label) },
-                        )
-                    }
-                }
-
-                if (authMethod == AuthMethod.REFRESH_TOKEN) {
-                    OutlinedTextField(
-                        value = refreshToken,
-                        onValueChange = {
-                            refreshToken = it
-                            validationError = null
-                        },
-                        label = { Text("Refresh Token (or DEMO)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 2,
-                    )
-                } else {
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = {
-                            username = it
-                            validationError = null
-                        },
-                        label = { Text("Username / Email") },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = {
-                            password = it
-                            validationError = null
-                        },
-                        label = { Text("Password") },
-                        singleLine = true,
-                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showPassword = !showPassword }) {
-                                Icon(
-                                    imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                    contentDescription = "Toggle password visibility",
-                                )
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = {
+                        username = it
+                        validationError = null
+                    },
+                    label = { Text("Email") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = {
+                        password = it
+                        validationError = null
+                    },
+                    label = { Text("Password") },
+                    singleLine = true,
+                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showPassword = !showPassword }) {
+                            Icon(
+                                imageVector = if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle password visibility",
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
 
                 OutlinedTextField(
                     value = pin,
-                    onValueChange = { pin = it },
-                    label = { Text("Vehicle PIN") },
+                    onValueChange = {
+                        pin = it
+                        validationError = null
+                    },
+                    label = { Text("Bluelink PIN (4-digit)") },
+                    supportingText = { Text("Required for lock, unlock, climate, and charging") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     visualTransformation = if (showPin) VisualTransformation.None else PasswordVisualTransformation(),
@@ -313,30 +262,24 @@ fun SettingsScreen(
                 Button(
                     onClick = {
                         val trimmedUser = username.trim()
-                        val trimmedRefresh = refreshToken.trim()
-                        if (authMethod == AuthMethod.REFRESH_TOKEN && trimmedRefresh.isEmpty()) {
-                            validationError = "Please enter your refresh token (or tap Try Demo Mode)."
-                            return@Button
-                        }
-                        if (authMethod == AuthMethod.CREDENTIALS && (trimmedUser.isEmpty() || password.isEmpty())) {
-                            validationError = "Please enter your username/email and password."
+                        if (trimmedUser.isEmpty() || password.isEmpty()) {
+                            validationError = "Please enter your MyHyundai email and password."
                             return@Button
                         }
                         validationError = null
                         onConnect(
                             AppConfig(
-                                manufacturer = manufacturer,
+                                manufacturer = Manufacturer.HYUNDAI,
                                 auth = AuthConfig(
                                     username = trimmedUser,
                                     password = password,
                                     pin = pin.trim(),
-                                    region = region,
-                                    refreshToken = trimmedRefresh,
+                                    region = Region.USA,
                                 ),
                                 tempUnit = tempUnit,
                                 distanceUnit = distanceUnit,
                                 vin = vin.trim().ifBlank { null },
-                                isDemo = trimmedRefresh.equals("DEMO", ignoreCase = true),
+                                isDemo = false,
                                 theme = appTheme,
                                 darkMode = darkMode,
                             ),

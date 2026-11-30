@@ -45,6 +45,9 @@ class BluelinkDemoClientTest {
         client.sendSetChargeLimit(ChargeLimit(acPercent = 70, dcPercent = 80))
         assertEquals(ChargeLimit(70, 80), client.getCachedSnapshot().status.chargeLimit)
 
+        assertTrue(client.sendFlashLights().isSuccess)
+        assertTrue(client.sendHornAndLights().isSuccess)
+
         val milesRange = client.getCachedSnapshot().status.range
         client.updateConfig(client.config.copy(distanceUnit = DistanceUnit.KM))
         val kmRange = client.getCachedSnapshot().status.range

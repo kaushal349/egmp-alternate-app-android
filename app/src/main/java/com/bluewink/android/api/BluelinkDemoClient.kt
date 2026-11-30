@@ -139,4 +139,14 @@ class BluelinkDemoClient(
         status = status.copy(chargeLimit = limit, lastRemoteStatusCheckMs = System.currentTimeMillis())
         return CommandResult(isSuccess = true, status = status)
     }
+
+    override suspend fun sendFlashLights(): CommandResult {
+        if (simulatedDelayMs > 0) delay(simulatedDelayMs)
+        return CommandResult(isSuccess = true, status = status)
+    }
+
+    override suspend fun sendHornAndLights(): CommandResult {
+        if (simulatedDelayMs > 0) delay(simulatedDelayMs)
+        return CommandResult(isSuccess = true, status = status)
+    }
 }

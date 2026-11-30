@@ -231,6 +231,7 @@ class BluelinkUsaClientTest {
         var climateAttempts = 0
         var climateOffContentType: String? = "unset"
         var lastCommandPath = ""
+        var lastPollServiceType: String? = null
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -247,14 +248,15 @@ class BluelinkUsaClientTest {
                     path.contains("ac/v2/rcs/rvs/vehicleStatus") -> MockResponse()
                         .setResponseCode(200)
                         .setBody(
-                            """{"vehicleStatus":{"dateTime":"2026-11-30T02:55:00-08:00","doorLock":true,"airCtrlOn":false,"battery":{"batSoc":90},"evStatus":{"batteryStatus":75,"batteryCharge":false,"batteryPlugin":1,"drvDistance":[{"rangeByFuel":{"evModeRange":{"value":210}}}]}}}""",
+                            """{"vehicleStatus":{"dateTime":"2026-11-30T02:55:00-08:00","doorLock":true,"airCtrlOn":false,"engine":false,"hoodOpen":true,"trunkOpen":false,"washerFluidStatus":true,"doorOpen":{"frontLeft":1,"frontRight":0,"backLeft":0,"backRight":0},"tirePressureLamp":{"tirePressureLampAll":1,"tirePressureLampFL":0,"tirePressureLampFR":0,"tirePressureLampRL":0,"tirePressureLampRR":0},"battery":{"batSoc":90},"evStatus":{"batteryStatus":75,"batteryCharge":false,"batteryPlugin":1,"drvDistance":[{"rangeByFuel":{"evModeRange":{"value":210,"unit":3}}}]}}}""",
                         )
                     path.contains("ac/v2/rcs/rfc/findMyCar") -> MockResponse()
                         .setResponseCode(200)
                         .setBody("""{"coord":{"lat":37.422,"lon":-122.084}}""")
                     path.contains("ac/v2/rcs/rdo/off") || path.contains("ac/v2/rcs/rdo/on") ||
                         path.contains("ac/v2/evc/charge/start") || path.contains("ac/v2/evc/charge/stop") ||
-                        path.contains("ac/v2/evc/charge/targetsoc/set") -> {
+                        path.contains("ac/v2/evc/charge/targetsoc/set") ||
+                        path.contains("ac/v2/rcs/rhl/light") || path.contains("ac/v2/rcs/rhl/hnl") -> {
                         lastCommandPath = path
                         MockResponse().setResponseCode(200).addHeader("tmsTid", "tid-123")
                     }
@@ -266,9 +268,12 @@ class BluelinkUsaClientTest {
                         climateOffContentType = request.getHeader("Content-Type")
                         MockResponse().setResponseCode(200).addHeader("tmsTid", "tid-stop")
                     }
-                    path.contains("ac/v2/rmt/getRunningStatus") -> MockResponse()
-                        .setResponseCode(200)
-                        .setBody("""{"status":"SUCCESS"}""")
+                    path.contains("ac/v2/rmt/getRunningStatus") -> {
+                        lastPollServiceType = request.getHeader("service_type")
+                        MockResponse()
+                            .setResponseCode(200)
+                            .setBody("""{"status":"SUCCESS"}""")
+                    }
                     else -> MockResponse().setResponseCode(404)
                 }
             }
@@ -286,16 +291,30 @@ class BluelinkUsaClientTest {
         client.init(refreshAuth = true)
         assertEquals(12345, client.getCachedSnapshot()!!.car.odometer)
 
-        // Wake vehicle + location
+        // Wake vehicle + location + health status fields
         val wakeSnapshot = client.getStatus(forceUpdate = true, noCache = true, includeLocation = true)
         assertNotNull(wakeSnapshot.status.location)
         assertEquals(37.422, wakeSnapshot.status.location!!.latitude, 0.001)
+        assertTrue(wakeSnapshot.status.hoodOpen)
+        assertFalse(wakeSnapshot.status.trunkOpen)
+        assertTrue(wakeSnapshot.status.anyDoorOpen)
+        assertTrue(wakeSnapshot.status.tirePressureWarning)
+        assertTrue(wakeSnapshot.status.washerFluidLow)
+        assertFalse(wakeSnapshot.status.engineOn)
 
         // Lock & Unlock
         assertTrue(client.sendLock().isSuccess)
         assertTrue(lastCommandPath.contains("rdo/off"))
         assertTrue(client.sendUnlock().isSuccess)
         assertTrue(lastCommandPath.contains("rdo/on"))
+
+        // Flash Lights & Horn + Lights
+        assertTrue(client.sendFlashLights().isSuccess)
+        assertTrue(lastCommandPath.contains("rhl/light"))
+        assertEquals("LIGHTS_ONLY", lastPollServiceType)
+        assertTrue(client.sendHornAndLights().isSuccess)
+        assertTrue(lastCommandPath.contains("rhl/hnl"))
+        assertEquals("HORN_AND_LIGHTS", lastPollServiceType)
 
         // Start & Stop Charge
         assertTrue(client.sendStartCharge().isSuccess)

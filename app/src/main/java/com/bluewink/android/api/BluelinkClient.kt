@@ -30,6 +30,8 @@ interface BluelinkClient {
     suspend fun sendClimateOn(request: ClimateRequest): CommandResult
     suspend fun sendClimateOff(): CommandResult
     suspend fun sendSetChargeLimit(limit: ChargeLimit): CommandResult
+    suspend fun sendFlashLights(): CommandResult
+    suspend fun sendHornAndLights(): CommandResult
 }
 
 object ApiUtils {

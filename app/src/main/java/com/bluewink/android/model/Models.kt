@@ -134,6 +134,12 @@ data class BluelinkStatus(
     val odometer: Int,
     val location: VehicleLocation? = null,
     val chargeLimit: ChargeLimit? = null,
+    val hoodOpen: Boolean = false,
+    val trunkOpen: Boolean = false,
+    val anyDoorOpen: Boolean = false,
+    val tirePressureWarning: Boolean = false,
+    val washerFluidLow: Boolean = false,
+    val engineOn: Boolean = false,
 )
 
 @Serializable

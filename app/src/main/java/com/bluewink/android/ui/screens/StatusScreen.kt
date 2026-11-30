@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PowerOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -222,6 +223,40 @@ fun StatusScreen(
                     ChargingCard(status = status)
                 }
 
+                // Vehicle alerts banner when doors, frunk, trunk, tires, or washer fluid need attention
+                val alerts = buildList {
+                    if (status.anyDoorOpen) add("Door open")
+                    if (status.hoodOpen) add("Frunk open")
+                    if (status.trunkOpen) add("Trunk open")
+                    if (status.tirePressureWarning) add("Low tire pressure")
+                    if (status.washerFluidLow) add("Low washer fluid")
+                }
+                if (alerts.isNotEmpty()) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(18.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                            Text(
+                                text = alerts.joinToString(" • "),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                            )
+                        }
+                    }
+                }
+
                 // 2x2 quick status grid
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -275,6 +310,34 @@ fun StatusScreen(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         DetailRow(label = "12V Battery", value = "${status.twelveSoc}%")
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        DetailRow(
+                            label = "Power",
+                            value = if (status.engineOn) "Ready" else "Off",
+                            warning = status.engineOn,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        DetailRow(
+                            label = "Frunk",
+                            value = if (status.hoodOpen) "Open" else "Closed",
+                            warning = status.hoodOpen,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        DetailRow(
+                            label = "Trunk",
+                            value = if (status.trunkOpen) "Open" else "Closed",
+                            warning = status.trunkOpen,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        DetailRow(
+                            label = "Tire Pressure",
+                            value = if (status.tirePressureWarning) "Low" else "OK",
+                            warning = status.tirePressureWarning,
+                        )
+                        if (status.washerFluidLow) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            DetailRow(label = "Washer Fluid", value = "Low", warning = true)
+                        }
                         if (status.odometer > 0) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             val formattedOdo = NumberFormat.getIntegerInstance().format(status.odometer)
@@ -479,7 +542,7 @@ private fun QuickStatusTile(
 }
 
 @Composable
-private fun DetailRow(label: String, value: String) {
+private fun DetailRow(label: String, value: String, warning: Boolean = false) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -487,7 +550,12 @@ private fun DetailRow(label: String, value: String) {
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(text = label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        Text(text = value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (warning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+        )
     }
 }
 
