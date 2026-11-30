@@ -95,6 +95,7 @@ data class BluelinkCar(
     val modelName: String,
     val modelYear: String,
     val odometer: Int = 0,
+    val generation: String? = null,
 )
 
 @Serializable

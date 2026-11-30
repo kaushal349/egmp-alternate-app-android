@@ -88,6 +88,7 @@ class BluelinkUsaClient(
             carVin = existing.car.vin
             carId = existing.car.id
             carModelYear = existing.car.modelYear
+            carGeneration = existing.car.generation
             carOdometer = existing.car.odometer
             if (refreshAuth) {
                 refreshLogin(force = false)
@@ -155,30 +156,38 @@ class BluelinkUsaClient(
     override suspend fun sendSetChargeLimit(limit: ChargeLimit): CommandResult = setChargeLimitInternal(limit)
 
     private fun baseHeaders(): Map<String, String> = mapOf(
+        "origin" to "https://api.telematics.hyundaiusa.com",
+        "referer" to "https://api.telematics.hyundaiusa.com/login",
         "from" to "SPA",
         "to" to "ISS",
         "language" to "0",
         "offset" to ApiUtils.formatTimeZoneOffset().take(3),
+        "refresh" to "false",
+        "encryptFlag" to "false",
         "client_id" to "m66129Bb-em93-SPAHYN-bZ91-am4540zp19920",
         "clientSecret" to "v558o935-6nne-423i-baa8",
         "username" to config.auth.username,
         "blueLinkServicePin" to config.auth.pin,
         "brandIndicator" to "H",
-        "User-Agent" to "okhttp/3.14.9",
+        "User-Agent" to "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/75.0.3770.142 Safari/537.36",
     )
+
+    private fun resolvedGeneration(): String {
+        val currentCar = session?.car
+        val year = (currentCar?.modelYear ?: carModelYear)?.toIntOrNull()
+        return (currentCar?.generation ?: carGeneration)?.takeIf { it.isNotBlank() }
+            ?: if (year != null && year >= 2025) "3" else "2"
+    }
 
     private fun carHeaders(): Map<String, String> {
         val currentCar = session?.car
-        val year = (currentCar?.modelYear ?: carModelYear)?.toIntOrNull()
-        val gen = carGeneration?.takeIf { it.isNotBlank() }
-            ?: if (year != null && year >= 2025) "3" else "2"
         val vin = currentCar?.vin ?: carVin.orEmpty()
         val regId = currentCar?.id ?: carId.orEmpty()
         return mapOf(
             "registrationId" to regId,
-            "VIN" to vin,
+            "vin" to vin,
             "APPCLOUD-VIN" to vin,
-            "gen" to gen,
+            "gen" to resolvedGeneration(),
         )
     }
 
@@ -233,12 +242,16 @@ class BluelinkUsaClient(
         val existingRefresh = (tokens ?: session?.tokens)?.refreshToken.orEmpty()
         if (existingRefresh.isBlank()) return null
 
+        // Hyundai USA requires username + password + grant_type + refresh_token on /v2/ac/oauth/token
         val payload = buildJsonObject {
+            put("username", config.auth.username)
+            put("password", config.auth.password)
+            put("grant_type", "refresh_token")
             put("refresh_token", existingRefresh)
         }.toString()
 
         val resp = executeRequest(
-            path = "v2/ac/oauth/token/refresh",
+            path = "v2/ac/oauth/token",
             method = "POST",
             body = payload,
             includeAuth = false,
@@ -320,6 +333,7 @@ class BluelinkUsaClient(
             modelName = chosen.str("modelCode").orEmpty(),
             modelYear = modelYear,
             odometer = odometer,
+            generation = normalizedGen,
         )
     }
 
@@ -469,6 +483,7 @@ class BluelinkUsaClient(
 
     private suspend fun lockUnlock(shouldLock: Boolean): CommandResult {
         val current = session ?: throw IllegalStateException("No vehicle selected")
+        val actionLabel = if (shouldLock) "lock" else "unlock"
         val payload = buildJsonObject {
             put("userName", config.auth.username)
             put("vin", current.car.vin)
@@ -480,31 +495,30 @@ class BluelinkUsaClient(
             extraHeaders = carHeaders(),
         )
         if (resp.code == 200) {
-            val tid = resp.header("tmsTid")
+            val tid = extractTransactionId(resp)
             if (!tid.isNullOrBlank()) return pollForCommandCompletion(tid)
             return CommandResult(isSuccess = true, status = current.status)
         }
-        throw IllegalStateException("Failed to send lock command (HTTP ${resp.code})")
+        val detail = extractErrorDetail(resp)
+        throw IllegalStateException("Failed to send $actionLabel command (HTTP ${resp.code}$detail)")
     }
 
     private suspend fun startStopCharge(shouldCharge: Boolean): CommandResult {
         val current = session ?: throw IllegalStateException("No vehicle selected")
-        val payload = buildJsonObject {
-            put("userName", config.auth.username)
-            put("vin", current.car.vin)
-        }.toString()
+        val actionLabel = if (shouldCharge) "start charge" else "stop charge"
         val resp = executeRequest(
             path = if (shouldCharge) "ac/v2/evc/charge/start" else "ac/v2/evc/charge/stop",
             method = "POST",
-            body = payload,
+            body = "",
             extraHeaders = carHeaders(),
         )
         if (resp.code == 200) {
-            val tid = resp.header("tmsTid")
+            val tid = extractTransactionId(resp)
             if (!tid.isNullOrBlank()) return pollForCommandCompletion(tid, CHARGE_COMPLETION_POLLS)
             return CommandResult(isSuccess = true, status = current.status)
         }
-        throw IllegalStateException("Failed to send charge command (HTTP ${resp.code})")
+        val detail = extractErrorDetail(resp)
+        throw IllegalStateException("Failed to send $actionLabel command (HTTP ${resp.code}$detail)")
     }
 
     private suspend fun climateOnInternal(
@@ -517,6 +531,7 @@ class BluelinkUsaClient(
         } else {
             if (request.temp % 1.0 == 0.0) request.temp.toInt().toString() else request.temp.toString()
         }
+        val includeGen3Extras = resolvedGeneration() == "3" && !retryWithoutSeat
 
         val payload = buildJsonObject {
             put("airCtrl", 1)
@@ -528,12 +543,12 @@ class BluelinkUsaClient(
                     put("unit", if (config.tempUnit == TempUnit.F) 1 else 0)
                 },
             )
-            if (!retryWithoutSeat) {
+            if (includeGen3Extras) {
                 put("igniOnDuration", request.durationMinutes)
             }
             put("heating1", ApiUtils.getHeatingValue(request.rearDefrost, request.steering))
             val seats = request.seatClimateOption
-            if (seats != null && seats.isActive && !retryWithoutSeat) {
+            if (includeGen3Extras && seats != null && seats.isActive) {
                 put(
                     "seatHeaterVentInfo",
                     buildJsonObject {
@@ -553,14 +568,15 @@ class BluelinkUsaClient(
             extraHeaders = carHeaders(),
         )
         if (resp.code == 200) {
-            val tid = resp.header("tmsTid")
+            val tid = extractTransactionId(resp)
             if (!tid.isNullOrBlank()) return pollForCommandCompletion(tid)
             return CommandResult(isSuccess = true, status = current.status)
         }
-        if (!retryWithoutSeat) {
+        if (includeGen3Extras) {
             return climateOnInternal(request, retryWithoutSeat = true)
         }
-        throw IllegalStateException("Failed to send climate start command (HTTP ${resp.code})")
+        val detail = extractErrorDetail(resp)
+        throw IllegalStateException("Failed to send climate start command (HTTP ${resp.code}$detail)")
     }
 
     private suspend fun climateOffInternal(): CommandResult {
@@ -572,11 +588,12 @@ class BluelinkUsaClient(
             extraHeaders = carHeaders(),
         )
         if (resp.code == 200) {
-            val tid = resp.header("tmsTid")
+            val tid = extractTransactionId(resp)
             if (!tid.isNullOrBlank()) return pollForCommandCompletion(tid)
             return CommandResult(isSuccess = true, status = current.status)
         }
-        throw IllegalStateException("Failed to send climate stop command (HTTP ${resp.code})")
+        val detail = extractErrorDetail(resp)
+        throw IllegalStateException("Failed to send climate stop command (HTTP ${resp.code}$detail)")
     }
 
     private suspend fun setChargeLimitInternal(limit: ChargeLimit): CommandResult {
@@ -608,11 +625,12 @@ class BluelinkUsaClient(
             extraHeaders = carHeaders(),
         )
         if (resp.code == 200) {
-            val tid = resp.header("tmsTid")
+            val tid = extractTransactionId(resp)
             if (!tid.isNullOrBlank()) return pollForCommandCompletion(tid)
             return CommandResult(isSuccess = true, status = current.status)
         }
-        throw IllegalStateException("Failed to send charge limit command (HTTP ${resp.code})")
+        val detail = extractErrorDetail(resp)
+        throw IllegalStateException("Failed to send charge limit command (HTTP ${resp.code}$detail)")
     }
 
     private suspend fun fetchLocation(@Suppress("UNUSED_PARAMETER") vehicleId: String): VehicleLocation? {
@@ -630,14 +648,20 @@ class BluelinkUsaClient(
         }.getOrNull()
     }
 
+    private fun extractTransactionId(resp: HttpResp): String? =
+        resp.header("tmsTid") ?: resp.header("transactionId") ?: resp.header("Xid")
+
     private fun extractErrorDetail(resp: HttpResp): String {
         val obj = resp.jsonObject()
+        val subCode = obj?.str("errorSubCode")?.takeIf { it.isNotBlank() }
         val apiMsg = obj?.str("errorMessage")
             ?: obj?.str("error_description")
-            ?: obj?.str("errorSubCode")
             ?: obj?.str("message")
             ?: obj?.str("error")
-        return if (!apiMsg.isNullOrBlank()) " — ${apiMsg.take(60)}" else ""
+        val parts = listOfNotNull(subCode, apiMsg?.take(70)).filter { it.isNotBlank() }
+        if (parts.isNotEmpty()) return " — ${parts.joinToString(": ")}"
+        val rawSnippet = LogRedactor.redactBody(resp.body).replace("\n", " ").trim().take(70)
+        return if (rawSnippet.isNotEmpty() && !rawSnippet.startsWith("<")) " — $rawSnippet" else ""
     }
 
     private data class HttpResp(

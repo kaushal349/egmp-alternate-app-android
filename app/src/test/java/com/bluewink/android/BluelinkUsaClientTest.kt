@@ -148,8 +148,9 @@ class BluelinkUsaClientTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                val reqBody = request.body.readUtf8()
                 return when {
-                    path.contains("v2/ac/oauth/token/refresh") -> MockResponse()
+                    path.contains("v2/ac/oauth/token") && reqBody.contains("refresh_token") -> MockResponse()
                         .setResponseCode(200)
                         .setBody("""{"access_token":"rotated-access-tok","expires_in":"3600"}""")
                     path.contains("v2/ac/oauth/token") -> MockResponse()
@@ -194,8 +195,9 @@ class BluelinkUsaClientTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                val reqBody = request.body.readUtf8()
                 return when {
-                    path.contains("v2/ac/oauth/token/refresh") -> {
+                    path.contains("v2/ac/oauth/token") && reqBody.contains("refresh_token") -> {
                         refreshAttempts++
                         MockResponse().setResponseCode(200).setBody("""{"access_token":"t2","expires_in":"3600"}""")
                     }
@@ -258,11 +260,7 @@ class BluelinkUsaClientTest {
                     }
                     path.contains("ac/v2/evc/fatc/start") -> {
                         climateAttempts++
-                        if (climateAttempts == 1) {
-                            MockResponse().setResponseCode(400).setBody("""{"error":"seat not supported"}""")
-                        } else {
-                            MockResponse().setResponseCode(200).addHeader("tmsTid", "tid-climate")
-                        }
+                        MockResponse().setResponseCode(200).addHeader("tmsTid", "tid-climate")
                     }
                     path.contains("ac/v2/evc/fatc/stop") -> {
                         climateOffContentType = request.getHeader("Content-Type")
@@ -305,13 +303,13 @@ class BluelinkUsaClientTest {
         assertTrue(client.sendStopCharge().isSuccess)
         assertTrue(lastCommandPath.contains("charge/stop"))
 
-        // Climate On (retries without seat when first call returns 400) & Climate Off
+        // Climate On (Gen 2 omits Gen 3 extras on first call) & Climate Off
         assertTrue(
             client.sendClimateOn(
                 ClimateRequest(temp = 70.0, frontDefrost = true, rearDefrost = true, steering = true, seatClimateOption = SeatClimateOption(driver = 8)),
             ).isSuccess,
         )
-        assertEquals(2, climateAttempts)
+        assertEquals(1, climateAttempts)
         assertTrue(client.sendClimateOff().isSuccess)
         assertEquals(null, climateOffContentType)
 
