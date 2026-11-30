@@ -15,6 +15,9 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
+# Tink / AndroidX Security Crypto compile-time annotations
+-dontwarn com.google.errorprone.annotations.**
+
 # OkHttp
 -dontwarn okhttp3.**
 -dontwarn okio.**
