@@ -38,13 +38,15 @@ object LogRedactor {
     }
 
     fun redactBody(body: String): String {
-        if (body.isBlank()) return body
-        return runCatching {
-            val parsed = json.parseToJsonElement(body)
-            redactJsonElement(parsed).toString()
-        }.getOrElse {
-            formParamRegex.replace(body, "$1=[REDACTED]")
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return body
+        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            runCatching {
+                val parsed = json.parseToJsonElement(trimmed)
+                return redactJsonElement(parsed).toString()
+            }
         }
+        return formParamRegex.replace(body, "$1=[REDACTED]")
     }
 
     fun redactUrl(url: String): String {
