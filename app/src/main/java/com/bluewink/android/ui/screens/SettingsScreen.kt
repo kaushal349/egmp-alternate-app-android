@@ -97,7 +97,7 @@ fun SettingsScreen(
     var validationError by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
 
-    LaunchedEffect(state.config) {
+    LaunchedEffect(state.config.auth, state.config.manufacturer, state.config.vin) {
         manufacturer = state.config.manufacturer
         region = state.config.auth.region
         username = state.config.auth.username
@@ -105,6 +105,9 @@ fun SettingsScreen(
         pin = state.config.auth.pin
         refreshToken = state.config.auth.refreshToken
         vin = state.config.vin.orEmpty()
+    }
+
+    LaunchedEffect(state.config.tempUnit, state.config.distanceUnit, state.config.theme, state.config.darkMode) {
         tempUnit = state.config.tempUnit
         distanceUnit = state.config.distanceUnit
         appTheme = state.config.theme

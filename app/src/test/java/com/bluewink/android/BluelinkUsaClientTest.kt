@@ -3,12 +3,16 @@ package com.bluewink.android
 import com.bluewink.android.api.BluelinkUsaClient
 import com.bluewink.android.model.AppConfig
 import com.bluewink.android.model.AuthConfig
+import com.bluewink.android.model.ChargeLimit
+import com.bluewink.android.model.ClimateRequest
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.Manufacturer
 import com.bluewink.android.model.Region
+import com.bluewink.android.model.SeatClimateOption
 import com.bluewink.android.model.TempUnit
 import com.bluewink.android.storage.BluewinkStorage
 import com.bluewink.android.storage.InMemoryKeyValueStore
+import com.bluewink.android.utils.ErrorMessages
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -119,7 +123,7 @@ class BluelinkUsaClientTest {
 
         assertFalse(client.loginFailed)
         assertEquals("3", capturedGenHeader)
-        assertTrue(capturedEnrollmentPath.orEmpty().contains("driver%2Bev%40example.com"))
+        assertTrue(capturedEnrollmentPath.orEmpty().contains("ac/v2/enrollment/details/driver+ev@example.com"))
 
         val snapshot = client.getCachedSnapshot()
         assertNotNull(snapshot)
@@ -217,5 +221,139 @@ class BluelinkUsaClientTest {
         val thrown = runCatching { client.init(refreshAuth = true) }.exceptionOrNull()
         assertNotNull(thrown)
         assertEquals(0, refreshAttempts)
+        assertTrue(ErrorMessages.friendly(thrown!!).contains("HTTP 400"))
+    }
+
+    @Test
+    fun remoteCommands_lockUnlockChargeClimateLimitAndLocation_workEndToEnd() = runTest {
+        var climateAttempts = 0
+        var climateOffContentType: String? = "unset"
+        var lastCommandPath = ""
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.contains("v2/ac/oauth/token") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"access_token":"tok","refresh_token":"ref","expires_in":"3600"}""")
+                    path.contains("ac/v2/enrollment/details/") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(
+                            """{"enrolledVehicleDetails":[{"vehicleDetails":{"regid":"r1","vin":"VIN1","nickName":"I5","modelCode":"IONIQ 5","modelYear":"2024","vehicleGeneration":"GEN2","odometer":12345.6}}]}""",
+                        )
+                    path.contains("ac/v2/rcs/rvs/vehicleStatus") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(
+                            """{"vehicleStatus":{"dateTime":"2026-11-30T02:55:00-08:00","doorLock":true,"airCtrlOn":false,"battery":{"batSoc":90},"evStatus":{"batteryStatus":75,"batteryCharge":false,"batteryPlugin":1,"drvDistance":[{"rangeByFuel":{"evModeRange":{"value":210}}}]}}}""",
+                        )
+                    path.contains("ac/v2/rcs/rfc/findMyCar") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"coord":{"lat":37.422,"lon":-122.084}}""")
+                    path.contains("ac/v2/rcs/rdo/off") || path.contains("ac/v2/rcs/rdo/on") ||
+                        path.contains("ac/v2/evc/charge/start") || path.contains("ac/v2/evc/charge/stop") ||
+                        path.contains("ac/v2/evc/charge/targetsoc/set") -> {
+                        lastCommandPath = path
+                        MockResponse().setResponseCode(200).addHeader("tmsTid", "tid-123")
+                    }
+                    path.contains("ac/v2/evc/fatc/start") -> {
+                        climateAttempts++
+                        if (climateAttempts == 1) {
+                            MockResponse().setResponseCode(400).setBody("""{"error":"seat not supported"}""")
+                        } else {
+                            MockResponse().setResponseCode(200).addHeader("tmsTid", "tid-climate")
+                        }
+                    }
+                    path.contains("ac/v2/evc/fatc/stop") -> {
+                        climateOffContentType = request.getHeader("Content-Type")
+                        MockResponse().setResponseCode(200).addHeader("tmsTid", "tid-stop")
+                    }
+                    path.contains("ac/v2/rmt/getRunningStatus") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"status":"SUCCESS"}""")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val storage = BluewinkStorage(InMemoryKeyValueStore())
+        val client = BluelinkUsaClient(
+            initialConfig = usaConfig,
+            storage = storage,
+            baseUrl = server.url("/").toString(),
+            pollDelayMs = 0L,
+            logger = {},
+        )
+
+        client.init(refreshAuth = true)
+        assertEquals(12345, client.getCachedSnapshot()!!.car.odometer)
+
+        // Wake vehicle + location
+        val wakeSnapshot = client.getStatus(forceUpdate = true, noCache = true, includeLocation = true)
+        assertNotNull(wakeSnapshot.status.location)
+        assertEquals(37.422, wakeSnapshot.status.location!!.latitude, 0.001)
+
+        // Lock & Unlock
+        assertTrue(client.sendLock().isSuccess)
+        assertTrue(lastCommandPath.contains("rdo/off"))
+        assertTrue(client.sendUnlock().isSuccess)
+        assertTrue(lastCommandPath.contains("rdo/on"))
+
+        // Start & Stop Charge
+        assertTrue(client.sendStartCharge().isSuccess)
+        assertTrue(lastCommandPath.contains("charge/start"))
+        assertTrue(client.sendStopCharge().isSuccess)
+        assertTrue(lastCommandPath.contains("charge/stop"))
+
+        // Climate On (retries without seat when first call returns 400) & Climate Off
+        assertTrue(
+            client.sendClimateOn(
+                ClimateRequest(temp = 70.0, frontDefrost = true, rearDefrost = true, steering = true, seatClimateOption = SeatClimateOption(driver = 8)),
+            ).isSuccess,
+        )
+        assertEquals(2, climateAttempts)
+        assertTrue(client.sendClimateOff().isSuccess)
+        assertEquals(null, climateOffContentType)
+
+        // Charge Limit
+        assertTrue(client.sendSetChargeLimit(ChargeLimit(acPercent = 80, dcPercent = 90)).isSuccess)
+        assertTrue(lastCommandPath.contains("targetsoc/set"))
+    }
+
+    @Test
+    fun multiVehicleSelection_populatesCarOptionsWhenNoVinConfigured() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.contains("v2/ac/oauth/token") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody("""{"access_token":"tok","refresh_token":"ref","expires_in":"3600"}""")
+                    path.contains("ac/v2/enrollment/details/") -> MockResponse()
+                        .setResponseCode(200)
+                        .setBody(
+                            """{"enrolledVehicleDetails":[
+                                {"vehicleDetails":{"regid":"r1","vin":"VIN1","nickName":"Car 1","modelCode":"IONIQ 5","modelYear":"2024"}},
+                                {"vehicleDetails":{"regid":"r2","vin":"VIN2","nickName":"Car 2","modelCode":"IONIQ 6","modelYear":"2025"}}
+                            ]}""",
+                        )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val storage = BluewinkStorage(InMemoryKeyValueStore())
+        val client = BluelinkUsaClient(
+            initialConfig = usaConfig.copy(vin = null),
+            storage = storage,
+            baseUrl = server.url("/").toString(),
+            logger = {},
+        )
+        client.init(refreshAuth = true)
+
+        assertFalse(client.loginFailed)
+        assertEquals(2, client.carOptions.size)
+        assertEquals("VIN1", client.carOptions[0].vin)
+        assertEquals("VIN2", client.carOptions[1].vin)
     }
 }

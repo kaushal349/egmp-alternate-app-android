@@ -2,8 +2,10 @@ package com.bluewink.android
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DirectionsCar
@@ -17,10 +19,12 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -28,6 +32,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.bluewink.android.model.DarkModePreference
 import com.bluewink.android.ui.screens.CommandsScreen
 import com.bluewink.android.ui.screens.SettingsScreen
 import com.bluewink.android.ui.screens.StatusScreen
@@ -67,6 +72,29 @@ fun BluewinkApp(viewModel: CarViewModel = viewModel()) {
             launchSingleTop = true
             restoreState = true
         }
+    }
+
+    val systemDark = isSystemInDarkTheme()
+    val isDark = when (state.config.darkMode) {
+        DarkModePreference.SYSTEM -> systemDark
+        DarkModePreference.LIGHT -> false
+        DarkModePreference.DARK -> true
+    }
+    val activity = LocalContext.current as? ComponentActivity
+    DisposableEffect(isDark) {
+        activity?.enableEdgeToEdge(
+            statusBarStyle = if (isDark) {
+                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+            },
+            navigationBarStyle = if (isDark) {
+                SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+            } else {
+                SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+            },
+        )
+        onDispose {}
     }
 
     BluewinkTheme(
@@ -123,6 +151,7 @@ fun BluewinkApp(viewModel: CarViewModel = viewModel()) {
                     onStartClimate = { viewModel.sendClimateOn(it) },
                     onStopClimate = { viewModel.sendClimateOff() },
                     onSetChargeLimit = { viewModel.sendSetChargeLimit(it) },
+                    onClearFeedback = { viewModel.clearCommandFeedback() },
                 )
             }
             composable(NavTab.SETTINGS.route) {

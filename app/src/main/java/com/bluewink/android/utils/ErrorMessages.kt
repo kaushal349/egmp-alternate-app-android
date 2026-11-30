@@ -20,6 +20,16 @@ object ErrorMessages {
 
     fun friendly(error: Throwable): String {
         val msg = error.message?.trim().orEmpty()
+        // Keep concise, safe HTTP diagnostics for retrieve/send failures so issues are actionable
+        if ((msg.startsWith("Failed to retrieve ", ignoreCase = true) ||
+                msg.startsWith("Failed to send ", ignoreCase = true)) &&
+            msg.length < 140 &&
+            !msg.contains('{') &&
+            !msg.contains("http://") &&
+            !msg.contains("https://")
+        ) {
+            return msg
+        }
         for ((regex, friendly) in patterns) {
             if (regex.containsMatchIn(msg)) return friendly
         }

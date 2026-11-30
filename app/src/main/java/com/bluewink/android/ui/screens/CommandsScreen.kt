@@ -60,6 +60,7 @@ import com.bluewink.android.model.Region
 import com.bluewink.android.model.SeatClimateOption
 import com.bluewink.android.model.TempUnit
 import com.bluewink.android.viewmodel.CarUiState
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private val SEAT_LEVELS = listOf(
@@ -80,6 +81,7 @@ fun CommandsScreen(
     onStartClimate: (ClimateRequest) -> Unit,
     onStopClimate: () -> Unit,
     onSetChargeLimit: (ChargeLimit) -> Unit,
+    onClearFeedback: () -> Unit = {},
 ) {
     if (!state.isConnected) {
         Box(
@@ -125,6 +127,13 @@ fun CommandsScreen(
         state.status?.chargeLimit?.let { limit ->
             if (limit.acPercent in 50..100) acLimit = limit.acPercent.toFloat()
             if (limit.dcPercent in 50..100) dcLimit = limit.dcPercent.toFloat()
+        }
+    }
+
+    LaunchedEffect(state.commandFeedback) {
+        if (state.commandFeedback != null && !state.commandFeedback.isError) {
+            delay(4000)
+            onClearFeedback()
         }
     }
 

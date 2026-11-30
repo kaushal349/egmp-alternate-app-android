@@ -39,6 +39,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
 import java.time.Instant
 import java.time.LocalDateTime
+import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
@@ -66,6 +67,7 @@ class BluelinkUsaClient(
     private var carVin: String? = null
     private var carId: String? = null
     private var carModelYear: String? = null
+    private var carGeneration: String? = null
     private var carOdometer: Int = 0
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -168,7 +170,8 @@ class BluelinkUsaClient(
     private fun carHeaders(): Map<String, String> {
         val currentCar = session?.car
         val year = (currentCar?.modelYear ?: carModelYear)?.toIntOrNull()
-        val gen = if (year != null && year >= 2025) "3" else "2"
+        val gen = carGeneration?.takeIf { it.isNotBlank() }
+            ?: if (year != null && year >= 2025) "3" else "2"
         val vin = currentCar?.vin ?: carVin.orEmpty()
         val regId = currentCar?.id ?: carId.orEmpty()
         return mapOf(
@@ -256,17 +259,19 @@ class BluelinkUsaClient(
 
     private suspend fun fetchCar(): BluelinkCar? {
         val desiredVin = config.vin ?: session?.car?.vin
-        val encodedUsername = URLEncoder.encode(config.auth.username, Charsets.UTF_8.name())
+        // Hyundai USA requires literal '@' in the enrollment path segment (not '%40')
+        val safeUsername = encodeUsernamePathSegment(config.auth.username)
         val resp = executeRequest(
-            path = "ac/v2/enrollment/details/$encodedUsername",
+            path = "ac/v2/enrollment/details/$safeUsername",
             method = "GET",
         )
         if (resp.code != 200) {
-            throw IllegalStateException("Failed to retrieve vehicles (HTTP ${resp.code})")
+            val detail = extractErrorDetail(resp)
+            throw IllegalStateException("Failed to retrieve vehicles (HTTP ${resp.code}$detail)")
         }
 
         val enrolled = resp.jsonObject()?.get("enrolledVehicleDetails") as? JsonArray
-            ?: throw IllegalStateException("Failed to retrieve vehicle list: no vehicles returned")
+            ?: throw IllegalStateException("Failed to retrieve vehicle list (missing enrolledVehicleDetails)")
 
         if (enrolled.isEmpty()) {
             throw IllegalStateException("No vehicle found on your account.")
@@ -298,11 +303,14 @@ class BluelinkUsaClient(
         val vin = chosen.str("vin").orEmpty()
         val regId = chosen.str("regid").orEmpty()
         val modelYear = chosen.str("modelYear").orEmpty()
-        val odometer = chosen.intOrNull("odometer") ?: 0
+        val rawGen = chosen.str("vehicleGeneration") ?: chosen.str("generation")
+        val normalizedGen = rawGen?.filter { it.isDigit() }?.takeIf { it.isNotEmpty() }
+        val odometer = chosen.doubleOrNull("odometer")?.toInt() ?: 0
 
         carVin = vin
         carId = regId
         carModelYear = modelYear
+        carGeneration = normalizedGen
         carOdometer = odometer
 
         return BluelinkCar(
@@ -326,7 +334,8 @@ class BluelinkUsaClient(
             extraHeaders = carHeaders() + ("refresh" to if (forceUpdate) "true" else "false"),
         )
         if (resp.code != 200) {
-            throw IllegalStateException("Failed to retrieve vehicle status (HTTP ${resp.code})")
+            val detail = extractErrorDetail(resp)
+            throw IllegalStateException("Failed to retrieve vehicle status (HTTP ${resp.code}$detail)")
         }
 
         val location = if (includeLocation) fetchLocation(vehicleId) else null
@@ -621,6 +630,16 @@ class BluelinkUsaClient(
         }.getOrNull()
     }
 
+    private fun extractErrorDetail(resp: HttpResp): String {
+        val obj = resp.jsonObject()
+        val apiMsg = obj?.str("errorMessage")
+            ?: obj?.str("error_description")
+            ?: obj?.str("errorSubCode")
+            ?: obj?.str("message")
+            ?: obj?.str("error")
+        return if (!apiMsg.isNullOrBlank()) " — ${apiMsg.take(60)}" else ""
+    }
+
     private data class HttpResp(
         val code: Int,
         val body: String,
@@ -658,8 +677,12 @@ class BluelinkUsaClient(
         headers.forEach { (k, v) -> requestBuilder.header(k, v) }
 
         if (method.equals("POST", ignoreCase = true)) {
-            val mediaType = "application/json; charset=utf-8".toMediaType()
-            requestBuilder.post((body ?: "").toRequestBody(mediaType))
+            if (body.isNullOrEmpty()) {
+                requestBuilder.post("".toRequestBody(null))
+            } else {
+                val mediaType = "application/json; charset=utf-8".toMediaType()
+                requestBuilder.post(body.toRequestBody(mediaType))
+            }
         } else {
             requestBuilder.get()
         }
@@ -709,6 +732,19 @@ class BluelinkUsaClient(
         private val hyundaiDateFormatter: DateTimeFormatter =
             DateTimeFormatter.ofPattern("yyyyMMddHHmmss")
 
+        /**
+         * Encodes only unsafe URL path characters while keeping RFC 3986 path sub-delims
+         * like '@' and '+' literal as required by Hyundai USA's enrollment endpoint.
+         */
+        fun encodeUsernamePathSegment(username: String): String =
+            URLEncoder.encode(username, Charsets.UTF_8.name())
+                .replace("+", "%20")
+                .replace("%40", "@")
+                .replace("%2B", "+")
+                .replace("%2E", ".")
+                .replace("%2D", "-")
+                .replace("%5F", "_")
+
         fun parseHyundaiDateTimeMs(raw: JsonElement?): Long {
             val str = (raw as? JsonPrimitive)?.contentOrNull?.trim()
             if (!str.isNullOrEmpty()) {
@@ -717,6 +753,9 @@ class BluelinkUsaClient(
                         val dt = LocalDateTime.parse(str, hyundaiDateFormatter)
                         return dt.toInstant(ZoneOffset.UTC).toEpochMilli()
                     }
+                }
+                runCatching {
+                    return OffsetDateTime.parse(str).toInstant().toEpochMilli()
                 }
                 runCatching {
                     return Instant.parse(str).toEpochMilli()
@@ -752,5 +791,8 @@ private fun JsonObject.longOrNull(key: String): Long? =
 private fun JsonObject.doubleOrNull(key: String): Double? =
     prim(key)?.doubleOrNull ?: prim(key)?.contentOrNull?.toDoubleOrNull()
 
-private fun JsonObject.boolOrFalse(key: String): Boolean =
-    prim(key)?.booleanOrNull ?: false
+private fun JsonObject.boolOrFalse(key: String): Boolean {
+    val p = prim(key) ?: return false
+    p.booleanOrNull?.let { return it }
+    return p.contentOrNull.equals("true", ignoreCase = true) || p.intOrNull == 1
+}
