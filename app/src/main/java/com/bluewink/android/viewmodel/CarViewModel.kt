@@ -76,6 +76,10 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                     isLoading = true,
                     error = null,
                     carOptions = emptyList(),
+                    car = if (forceFreshLogin) null else it.car,
+                    status = if (forceFreshLogin) null else it.status,
+                    isConnected = if (forceFreshLogin) false else it.isConnected,
+                    isDemo = if (forceFreshLogin) false else it.isDemo,
                 )
             }
             try {
@@ -129,6 +133,11 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                         isLoading = false,
                         error = null,
                     )
+                }
+
+                // When restoring a cached session on app startup, immediately fetch latest server status in background
+                if (!forceFreshLogin && !newClient.isDemo) {
+                    refreshStatus(forceWake = false, includeLocation = false)
                 }
             } catch (e: Exception) {
                 client = null

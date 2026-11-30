@@ -365,9 +365,9 @@ class BluelinkUsaClient(
         val now = System.currentTimeMillis()
         val lastRemoteMs = parseHyundaiDateTimeMs(status["dateTime"])
         val cachedStatus = session?.status
-        val rawOdometer = status.doubleOrNull("odometer")?.takeIf { it > 0.0 }
-            ?: session?.car?.odometer?.toDouble()?.takeIf { it > 0.0 }
-            ?: carOdometer.toDouble()
+        val statusOdo = status.doubleOrNull("odometer")?.takeIf { it > 0.0 } ?: 0.0
+        val carOdo = (session?.car?.odometer ?: carOdometer).toDouble().coerceAtLeast(0.0)
+        val rawOdometer = maxOf(statusOdo, carOdo)
         val convertedOdometer = ApiUtils.convertDistance(rawOdometer, apiDistanceUnit, config.distanceUnit)
 
         val evStatus = status["evStatus"]?.asObj()
@@ -421,11 +421,16 @@ class BluelinkUsaClient(
 
         val drvFirst = (evStatus["drvDistance"] as? JsonArray)?.firstOrNull()?.asObj()
         val rangeByFuel = drvFirst?.get("rangeByFuel")?.asObj()
-        val rawRange = rangeByFuel?.get("evModeRange")?.asObj()?.doubleOrNull("value")
-            ?: rangeByFuel?.get("totalAvailableRange")?.asObj()?.doubleOrNull("value")
-            ?: 0.0
+        val rangeObj = rangeByFuel?.get("evModeRange")?.asObj()
+            ?: rangeByFuel?.get("totalAvailableRange")?.asObj()
+        val rawRange = rangeObj?.doubleOrNull("value") ?: 0.0
+        val rangeSourceUnit = when (rangeObj?.intOrNull("unit")) {
+            1 -> DistanceUnit.KM
+            3 -> DistanceUnit.MI
+            else -> apiDistanceUnit
+        }
         val convertedRange = if (rawRange > 0.0) {
-            ApiUtils.convertDistance(rawRange, apiDistanceUnit, config.distanceUnit)
+            ApiUtils.convertDistance(rawRange, rangeSourceUnit, config.distanceUnit)
         } else {
             cachedStatus?.range ?: 0
         }
