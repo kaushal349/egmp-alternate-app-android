@@ -203,6 +203,35 @@ object EvInsightsCalculator {
         )
     }
 
+    fun resolveBestTripDistanceMiles(
+        gpsPathMiles: Double,
+        gpsPointsCount: Int,
+        straightLineMiles: Double,
+        odoDeltaMiles: Double?,
+        osrmRoadMiles: Double?,
+    ): Pair<Double, String> {
+        val validOdo = odoDeltaMiles?.takeIf { it >= 1.0 && it < 1_000.0 }
+        val validOsrm = osrmRoadMiles?.takeIf { it >= 0.25 && it < 1_000.0 }
+
+        // Tier 1: Live GPS road path (0.1 mi accuracy, handles curves & round trips)
+        if (gpsPointsCount >= 3 && gpsPathMiles >= 0.25) {
+            // If car odometer shows dramatically more distance (e.g. long tunnel / GPS drop), trust odometer
+            if (validOdo != null && validOdo > (gpsPathMiles * 1.35 + 1.0)) {
+                return validOdo to "Car Odometer"
+            }
+            return gpsPathMiles to "GPS Path"
+        }
+        // Tier 2: Live Bluelink car odometer delta
+        if (validOdo != null) {
+            return validOdo to "Car Odometer"
+        }
+        // Tier 3: Free OSRM real road distance between start & end GPS
+        if (validOsrm != null) {
+            return validOsrm to "Road Route"
+        }
+        return maxOf(gpsPathMiles, straightLineMiles).coerceAtLeast(0.0) to "GPS"
+    }
+
     fun buildTripRecord(
         id: String,
         startedAtMs: Long,
@@ -215,6 +244,12 @@ object EvInsightsCalculator {
         pendingBluelinkSync: Boolean,
         startOdometer: Int = 0,
         startOdometerUnit: com.bluewink.android.model.DistanceUnit = com.bluewink.android.model.DistanceUnit.MI,
+        startLatitude: Double? = null,
+        startLongitude: Double? = null,
+        endLatitude: Double? = null,
+        endLongitude: Double? = null,
+        distanceSource: String = "GPS",
+        gpsPointsCount: Int = 0,
     ): TripRecord {
         val safeMiles = distanceMiles.coerceAtLeast(0.0)
         val socUsed = if (startSoc != null && endSoc != null && startSoc > endSoc) {
@@ -252,6 +287,12 @@ object EvInsightsCalculator {
             gasSavingsUsd = savings,
             deviceName = deviceName,
             pendingBluelinkSync = pendingBluelinkSync,
+            startLatitude = startLatitude,
+            startLongitude = startLongitude,
+            endLatitude = endLatitude,
+            endLongitude = endLongitude,
+            distanceSource = distanceSource,
+            gpsPointsCount = gpsPointsCount,
         )
     }
 

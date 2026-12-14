@@ -163,6 +163,34 @@ object AbrpRouteEngine {
         }
     }
 
+    suspend fun fetchDrivingDistanceMiles(
+        startLat: Double,
+        startLon: Double,
+        endLat: Double,
+        endLon: Double,
+    ): Double? = withContext(Dispatchers.IO) {
+        val url = String.format(
+            Locale.US,
+            "https://router.project-osrm.org/route/v1/driving/%.5f,%.5f;%.5f,%.5f?overview=false&steps=false",
+            startLon,
+            startLat,
+            endLon,
+            endLat,
+        )
+        val resp = try {
+            executeGet(url)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@withContext null
+        }
+        if (resp.code !in 200..299 || resp.body.isNullOrBlank()) return@withContext null
+        val root = runCatching { json.parseToJsonElement(resp.body) as? JsonObject }.getOrNull() ?: return@withContext null
+        val first = (root["routes"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return@withContext null
+        val meters = first["distance"]?.asDoubleOrNull() ?: return@withContext null
+        if (meters > 0.0) meters / METERS_PER_MILE else null
+    }
+
     suspend fun planEvRoute(
         origin: PlaceSuggestion,
         destination: PlaceSuggestion,

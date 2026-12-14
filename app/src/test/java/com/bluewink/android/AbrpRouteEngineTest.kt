@@ -6,9 +6,11 @@ import com.bluewink.android.insights.ChargerCandidate
 import com.bluewink.android.insights.ChargerNetworkFilter
 import com.bluewink.android.insights.ChargerSpeedTier
 import com.bluewink.android.insights.CruisingSpeed
+import com.bluewink.android.insights.EvInsightsCalculator
 import com.bluewink.android.insights.PlaceSuggestion
 import com.bluewink.android.insights.RoadRouteResult
 import com.bluewink.android.insights.RouteGeoPoint
+import com.bluewink.android.insights.TripPathFilter
 import com.bluewink.android.insights.WeatherCondition
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.TempUnit
@@ -264,5 +266,83 @@ class AbrpRouteEngineTest {
         assertTrue(plan.stops.isEmpty())
         assertTrue(plan.arrivalSocPercent in 10..15)
         assertNotNull(plan.warningMessage)
+    }
+
+    @Test
+    fun tripPathFilterRejectsJitterAndTeleportsAndAcceptsRealDriving() {
+        // Stationary jitter (3m) rejected
+        assertNull(
+            TripPathFilter.acceptStepMeters(
+                prevLat = 37.77490,
+                prevLon = -122.41940,
+                prevTimeMs = 1_000L,
+                newLat = 37.77492,
+                newLon = -122.41940,
+                newTimeMs = 4_000L,
+                accuracyMeters = 10f,
+                reportedSpeedMps = 0.2f,
+            ),
+        )
+        // Normal highway step (~90m in 3s = 30 m/s ≈ 67 mph) accepted
+        val step = TripPathFilter.acceptStepMeters(
+            prevLat = 37.77490,
+            prevLon = -122.41940,
+            prevTimeMs = 1_000L,
+            newLat = 37.77571,
+            newLon = -122.41940,
+            newTimeMs = 4_000L,
+            accuracyMeters = 8f,
+            reportedSpeedMps = 28f,
+        )
+        assertNotNull(step)
+        assertTrue(step!! in 80.0..100.0)
+        // Impossible GPS teleport (~11 km in 2s) rejected
+        assertNull(
+            TripPathFilter.acceptStepMeters(
+                prevLat = 37.77490,
+                prevLon = -122.41940,
+                prevTimeMs = 1_000L,
+                newLat = 37.87490,
+                newLon = -122.41940,
+                newTimeMs = 3_000L,
+                accuracyMeters = 10f,
+                reportedSpeedMps = 20f,
+            ),
+        )
+    }
+
+    @Test
+    fun resolvesTripDistancePriorityGpsPathThenOdometerThenOsrm() {
+        val (d1, s1) = EvInsightsCalculator.resolveBestTripDistanceMiles(
+            gpsPathMiles = 14.3,
+            gpsPointsCount = 120,
+            straightLineMiles = 8.1,
+            odoDeltaMiles = 14.0,
+            osrmRoadMiles = 14.1,
+        )
+        assertEquals(14.3, d1, 0.01)
+        assertEquals("GPS Path", s1)
+
+        // Tunnel GPS blackout where odometer is dramatically higher -> prefers Car Odometer
+        val (d2, s2) = EvInsightsCalculator.resolveBestTripDistanceMiles(
+            gpsPathMiles = 3.0,
+            gpsPointsCount = 20,
+            straightLineMiles = 11.0,
+            odoDeltaMiles = 12.0,
+            osrmRoadMiles = 12.1,
+        )
+        assertEquals(12.0, d2, 0.01)
+        assertEquals("Car Odometer", s2)
+
+        // No GPS path & no odometer -> uses OSRM road route instead of straight line
+        val (d3, s3) = EvInsightsCalculator.resolveBestTripDistanceMiles(
+            gpsPathMiles = 0.0,
+            gpsPointsCount = 0,
+            straightLineMiles = 5.4,
+            odoDeltaMiles = null,
+            osrmRoadMiles = 8.7,
+        )
+        assertEquals(8.7, d3, 0.01)
+        assertEquals("Road Route", s3)
     }
 }

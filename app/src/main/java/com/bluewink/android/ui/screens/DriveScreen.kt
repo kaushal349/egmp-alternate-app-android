@@ -1206,6 +1206,64 @@ private fun TripsSection(
         }
     }
 
+    // Automated GPS Path Permission Hint (only shown if "Allow all the time" location is not yet granted)
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasBgLocation by remember { mutableStateOf(BluetoothParkingHelper.hasBackgroundLocationPermission(context)) }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasBgLocation = BluetoothParkingHelper.hasBackgroundLocationPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    if (!hasBgLocation) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+        ) {
+            Row(
+                modifier = Modifier.padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MyLocation,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Boost Auto-Trip Accuracy",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    Text(
+                        text = "Set Location to \"Allow all the time\" so Bluewink records exact road-by-road distance automatically while driving.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                    )
+                }
+                FilledTonalButton(
+                    onClick = {
+                        val intent = Intent(
+                            android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", context.packageName, null),
+                        )
+                        runCatching { context.startActivity(intent) }
+                    },
+                    shape = RoundedCornerShape(100.dp),
+                ) {
+                    Text("Enable")
+                }
+            }
+        }
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1349,8 +1407,9 @@ private fun TripItemCard(trip: TripRecord, distanceUnit: DistanceUnit) {
                 } else {
                     ""
                 }
+                val sourceTag = trip.distanceSource.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
                 Text(
-                    text = socLine + formatTripTimestamp(trip.endedAtMs),
+                    text = socLine + formatTripTimestamp(trip.endedAtMs) + sourceTag,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )

@@ -17,10 +17,34 @@ import com.bluewink.android.storage.BluewinkStorage
 import java.util.concurrent.TimeUnit
 
 object WatchdogScheduler {
+    private const val WORK_DRIVE_START = "bluewink_drive_start_sync"
     private const val WORK_POST_PARK = "bluewink_post_park_watchdog"
     private const val WORK_CHARGE_MONITOR = "bluewink_charge_monitor"
 
-    fun schedulePostParkCheck(context: Context, delaySeconds: Long = 150L) {
+    fun scheduleDriveStartSync(context: Context, delaySeconds: Long = 20L) {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val request = OneTimeWorkRequestBuilder<DriveStartSyncWorker>()
+            .setInitialDelay(delaySeconds, TimeUnit.SECONDS)
+            .setConstraints(constraints)
+            .build()
+        runCatching {
+            WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+                WORK_DRIVE_START,
+                ExistingWorkPolicy.REPLACE,
+                request,
+            )
+        }
+    }
+
+    fun cancelDriveStartSync(context: Context) {
+        runCatching {
+            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(WORK_DRIVE_START)
+        }
+    }
+
+    fun schedulePostParkCheck(context: Context, delaySeconds: Long = 45L) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
@@ -72,6 +96,61 @@ object WatchdogScheduler {
     }
 }
 
+/**
+ * Runs shortly after the car turns ON (Bluetooth connects) so the HV battery is powering 12V
+ * (zero 12V drain) and captures live starting SoC % and starting odometer automatically.
+ */
+class DriveStartSyncWorker(
+    appContext: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(appContext, params) {
+    override suspend fun doWork(): Result {
+        val storage = runCatching { BluewinkStorage.getInstance(applicationContext) }.getOrNull()
+            ?: return Result.success()
+        val config = storage.loadConfig() ?: return Result.success()
+        if (config.isDemo || (config.auth.username.isBlank() && config.auth.refreshToken.isBlank())) {
+            return Result.success()
+        }
+        val activeSession = storage.loadActiveDriveSession() ?: return Result.success()
+
+        val snapshot = runCatching {
+            val client = BluelinkFactory.createAndInit(config, storage, refreshAuth = false)
+            if (client.loginFailed) return@runCatching null
+            client.getStatus(forceUpdate = true, noCache = true, includeLocation = false)
+        }.getOrNull() ?: return Result.success()
+
+        val status = snapshot.status
+        val liveSoc = status.soc.takeIf { it > 0.0 }
+        val liveOdo = status.odometer.takeIf { it > 0 } ?: 0
+
+        // Update active drive session if still driving
+        val latestActive = storage.loadActiveDriveSession()
+        if (latestActive != null && latestActive.id == activeSession.id) {
+            storage.saveActiveDriveSession(
+                latestActive.copy(
+                    startSoc = liveSoc ?: latestActive.startSoc,
+                    startOdometer = if (liveOdo > 0) liveOdo else latestActive.startOdometer,
+                    distanceUnit = config.distanceUnit,
+                ),
+            )
+            return Result.success()
+        }
+
+        // If a very short drive already finished before this worker returned, backfill its start metrics
+        val pendingTrip = storage.loadTripHistory().firstOrNull { it.id == activeSession.id && it.pendingBluelinkSync }
+        if (pendingTrip != null && (pendingTrip.startSoc == null || pendingTrip.startOdometer == 0)) {
+            storage.upsertTripRecord(
+                pendingTrip.copy(
+                    startSoc = pendingTrip.startSoc ?: liveSoc,
+                    startOdometer = if (pendingTrip.startOdometer > 0) pendingTrip.startOdometer else liveOdo,
+                    startOdometerUnit = config.distanceUnit,
+                ),
+            )
+        }
+        return Result.success()
+    }
+}
+
 class PostParkWatchdogWorker(
     appContext: Context,
     params: WorkerParameters,
@@ -85,15 +164,41 @@ class PostParkWatchdogWorker(
         }
 
         val watchdogSettings = storage.loadWatchdogSettings()
+        // Car just turned off — telematics modem is still awake, so forceUpdate=true gets LIVE
+        // SoC, odometer, and door/lock status instead of stale cached server data.
         val snapshotResult = runCatching {
             val client = BluelinkFactory.createAndInit(config, storage, refreshAuth = false)
             if (client.loginFailed) return@runCatching null
-            client.getStatus(forceUpdate = false, noCache = true, includeLocation = false)
+            runCatching {
+                client.getStatus(forceUpdate = true, noCache = true, includeLocation = false)
+            }.getOrElse {
+                client.getStatus(forceUpdate = false, noCache = true, includeLocation = false)
+            }
         }
         if (snapshotResult.isFailure) {
-            return if (runAttemptCount < 2) Result.retry() else Result.success()
+            // Still try OSRM road-distance refinement even if Bluelink is unreachable
+            refinePendingTrip(
+                storage = storage,
+                endOdometer = 0,
+                endSoc = null,
+                statusTimestampMs = 0L,
+                endUnit = config.distanceUnit,
+                settings = watchdogSettings,
+            )
+            return if (runAttemptCount < 1) Result.retry() else Result.success()
         }
-        val snapshot = snapshotResult.getOrNull() ?: return Result.success()
+        val snapshot = snapshotResult.getOrNull()
+        if (snapshot == null) {
+            refinePendingTrip(
+                storage = storage,
+                endOdometer = 0,
+                endSoc = null,
+                statusTimestampMs = 0L,
+                endUnit = config.distanceUnit,
+                settings = watchdogSettings,
+            )
+            return Result.success()
+        }
 
         val status = snapshot.status
         val carName = snapshot.car.nickName.ifBlank { snapshot.car.modelName }.ifBlank { "Your EV" }
@@ -136,7 +241,7 @@ class PostParkWatchdogWorker(
         refinePendingTrip(
             storage = storage,
             endOdometer = status.odometer,
-            endSoc = status.soc,
+            endSoc = status.soc.takeIf { it > 0.0 },
             statusTimestampMs = status.lastRemoteStatusCheckMs,
             endUnit = config.distanceUnit,
             settings = watchdogSettings,
@@ -162,10 +267,10 @@ class PostParkWatchdogWorker(
         return Result.success()
     }
 
-    private fun refinePendingTrip(
+    private suspend fun refinePendingTrip(
         storage: BluewinkStorage,
         endOdometer: Int,
-        endSoc: Double,
+        endSoc: Double?,
         statusTimestampMs: Long,
         endUnit: DistanceUnit,
         settings: WatchdogSettings,
@@ -178,9 +283,8 @@ class PostParkWatchdogWorker(
             storage.upsertTripRecord(pending.copy(pendingBluelinkSync = false))
             return
         }
-        if (statusTimestampMs > 0L && statusTimestampMs < pending.startedAtMs) {
-            return
-        }
+
+        val telemetryIsFresh = endSoc != null && (statusTimestampMs <= 0L || statusTimestampMs >= (pending.startedAtMs - 120_000L))
 
         val startMiles = if (pending.startOdometer > 0) {
             if (pending.startOdometerUnit == DistanceUnit.KM) {
@@ -191,31 +295,70 @@ class PostParkWatchdogWorker(
         } else {
             0.0
         }
-        val endMiles = if (endOdometer > 0) {
+        val endMiles = if (telemetryIsFresh && endOdometer > 0) {
             if (endUnit == DistanceUnit.KM) endOdometer * 0.621371 else endOdometer.toDouble()
         } else {
             0.0
         }
-
         val odoDeltaMiles = if (startMiles > 0.0 && endMiles > startMiles) {
             endMiles - startMiles
         } else {
-            pending.distanceMiles
+            null
         }
 
-        val finalDistance = if (odoDeltaMiles >= 0.3 && odoDeltaMiles < 1_000.0) odoDeltaMiles else pending.distanceMiles
+        // Tier 3 fallback: if live GPS path wasn't recorded (< 3 breadcrumb points), ask free OSRM
+        // for the real road distance between start & end GPS instead of straight-line Haversine.
+        val osrmRoadMiles = if (
+            pending.gpsPointsCount < 3 &&
+            pending.startLatitude != null && pending.startLongitude != null &&
+            pending.endLatitude != null && pending.endLongitude != null
+        ) {
+            val straight = com.bluewink.android.parking.ParkingNavigationMath.distanceMeters(
+                pending.startLatitude,
+                pending.startLongitude,
+                pending.endLatitude,
+                pending.endLongitude,
+            ) / 1609.344
+            if (straight >= 0.15) {
+                AbrpRouteEngine.fetchDrivingDistanceMiles(
+                    pending.startLatitude,
+                    pending.startLongitude,
+                    pending.endLatitude,
+                    pending.endLongitude,
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        val (bestDistance, distanceSource) = EvInsightsCalculator.resolveBestTripDistanceMiles(
+            gpsPathMiles = if (pending.gpsPointsCount >= 3) pending.distanceMiles else 0.0,
+            gpsPointsCount = pending.gpsPointsCount,
+            straightLineMiles = pending.distanceMiles,
+            odoDeltaMiles = odoDeltaMiles,
+            osrmRoadMiles = osrmRoadMiles,
+        )
+
         val refined = EvInsightsCalculator.buildTripRecord(
             id = pending.id,
             startedAtMs = pending.startedAtMs,
             endedAtMs = pending.endedAtMs,
-            distanceMiles = finalDistance,
+            distanceMiles = bestDistance,
             startSoc = pending.startSoc,
-            endSoc = endSoc,
+            endSoc = if (telemetryIsFresh) endSoc else pending.endSoc,
             settings = settings,
             deviceName = pending.deviceName,
             pendingBluelinkSync = false,
             startOdometer = pending.startOdometer,
             startOdometerUnit = pending.startOdometerUnit,
+            startLatitude = pending.startLatitude,
+            startLongitude = pending.startLongitude,
+            endLatitude = pending.endLatitude,
+            endLongitude = pending.endLongitude,
+            distanceSource = distanceSource,
+            gpsPointsCount = pending.gpsPointsCount,
         )
         storage.upsertTripRecord(refined)
     }

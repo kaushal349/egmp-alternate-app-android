@@ -250,6 +250,10 @@ data class ActiveDriveSession(
     val startLongitude: Double? = null,
     val distanceUnit: DistanceUnit = DistanceUnit.MI,
     val deviceName: String? = null,
+    val trackedMeters: Double = 0.0,
+    val lastTrackedLatitude: Double? = null,
+    val lastTrackedLongitude: Double? = null,
+    val gpsPointsCount: Int = 0,
 )
 
 @Serializable
@@ -268,6 +272,12 @@ data class TripRecord(
     val gasSavingsUsd: Double? = null,
     val deviceName: String? = null,
     val pendingBluelinkSync: Boolean = false,
+    val startLatitude: Double? = null,
+    val startLongitude: Double? = null,
+    val endLatitude: Double? = null,
+    val endLongitude: Double? = null,
+    val distanceSource: String = "GPS",
+    val gpsPointsCount: Int = 0,
 )
 
 @Serializable

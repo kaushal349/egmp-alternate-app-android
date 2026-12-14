@@ -504,22 +504,25 @@ fun StatusScreen(
             // Wake Vehicle button
             FilledTonalButton(
                 onClick = onWakeVehicle,
-                enabled = !state.isLoading && !state.isRefreshing,
+                enabled = !state.isLoading && !state.isRefreshing && !state.isAutoWaking,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(52.dp),
                 shape = RoundedCornerShape(100.dp),
             ) {
-                if (state.isLoading) {
+                if (state.isLoading || state.isAutoWaking) {
                     CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                 } else {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                 }
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Wake Vehicle", fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = if (state.isAutoWaking) "Waking Vehicle…" else "Wake Vehicle",
+                    fontWeight = FontWeight.SemiBold,
+                )
             }
             Text(
-                text = "Pull down from the top or tap Wake Vehicle to fetch live status & location",
+                text = "Auto-wakes on open and every 1 min while open • Pull down or tap to wake now",
                 modifier = Modifier.fillMaxWidth(),
                 textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.bodySmall,
