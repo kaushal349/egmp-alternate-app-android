@@ -66,12 +66,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,6 +94,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bluewink.android.insights.ChargerSpeedTier
 import com.bluewink.android.insights.CruisingSpeed
 import com.bluewink.android.insights.EvInsightsCalculator
@@ -127,18 +132,19 @@ private val CHARGE_TARGET_OPTIONS = listOf(70, 80, 90, 100)
 @Composable
 fun DriveScreen(
     state: CarUiState,
-    requestedSectionIndex: Int = 0,
+    requestedSectionIndex: Int? = null,
     onSectionRequestHandled: () -> Unit = {},
     onUpdateWatchdogSettings: (WatchdogSettings) -> Unit,
     onMarkMaintenanceDone: (String, Int) -> Unit,
     onAddManualTrip: (Double, Double?, Double?) -> Unit,
     onClearTrips: () -> Unit,
 ) {
-    var selectedSection by remember { mutableStateOf(DriveSection.PLANNER) }
+    var selectedSectionIndex by rememberSaveable { mutableIntStateOf(0) }
+    val selectedSection = DriveSection.entries.getOrElse(selectedSectionIndex) { DriveSection.PLANNER }
 
     LaunchedEffect(requestedSectionIndex) {
-        if (requestedSectionIndex in DriveSection.entries.indices && requestedSectionIndex != 0) {
-            selectedSection = DriveSection.entries[requestedSectionIndex]
+        if (requestedSectionIndex != null && requestedSectionIndex in DriveSection.entries.indices) {
+            selectedSectionIndex = requestedSectionIndex
             onSectionRequestHandled()
         }
     }
@@ -171,7 +177,7 @@ fun DriveScreen(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(100.dp))
-                            .clickable { selectedSection = section },
+                            .clickable { selectedSectionIndex = section.ordinal },
                         shape = RoundedCornerShape(100.dp),
                         color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
                     ) {
@@ -465,7 +471,7 @@ private fun JourneyPlannerSection(state: CarUiState) {
                 onValueChange = { input -> tripDistanceInput = sanitizeDecimalInput(input) },
                 label = { Text("Trip distance (${distanceUnit.label})") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 modifier = Modifier.fillMaxWidth(),
             )
 
@@ -669,8 +675,17 @@ private fun JourneyPlannerSection(state: CarUiState) {
 @Composable
 private fun PlanStat(value: String, label: String) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(text = value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold)
-        Text(text = label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.ExtraBold,
+            color = MaterialTheme.colorScheme.onSecondaryContainer,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+        )
     }
 }
 
@@ -960,6 +975,18 @@ private fun HealthAndWatchdogsSection(
         )
     }
     var hasBtPerm by remember { mutableStateOf(BluetoothParkingHelper.hasBluetoothPermission(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                hasBtPerm = BluetoothParkingHelper.hasBluetoothPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     val watchdogPermLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {

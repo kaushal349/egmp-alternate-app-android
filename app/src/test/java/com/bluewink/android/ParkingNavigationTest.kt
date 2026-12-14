@@ -44,6 +44,9 @@ class ParkingNavigationTest {
         assertEquals(-10f, ParkingNavigationMath.relativeBearingDegrees(355.0, 5.0), 0.01f)
         assertEquals(90f, ParkingNavigationMath.relativeBearingDegrees(90.0, 0.0), 0.01f)
         assertEquals(-90f, ParkingNavigationMath.relativeBearingDegrees(270.0, 0.0), 0.01f)
+        // Unbounded unwrapped headings (e.g. after 2+ full rotations) must never whip -350 degrees
+        assertEquals(10f, ParkingNavigationMath.relativeBearingDegrees(10.0, 720.0), 0.01f)
+        assertEquals(-10f, ParkingNavigationMath.relativeBearingDegrees(350.0, -720.0), 0.01f)
 
         // Smoothing across 358 -> 4 should move clockwise to ~359.2, not counter-clockwise
         val smoothed = ParkingNavigationMath.smoothAngleDegrees(358f, 4f, alpha = 0.2f)

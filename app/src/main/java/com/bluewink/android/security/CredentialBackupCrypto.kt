@@ -72,8 +72,10 @@ object CredentialBackupCrypto {
     fun decrypt(encodedEnvelope: String, passphrase: String): BluewinkBackupPayload {
         require(passphrase.length >= 4) { "Passphrase must be at least 4 characters." }
         val envelope = json.decodeFromString<EncryptedBackupEnvelope>(encodedEnvelope.trim())
+        require(envelope.format == "bluewink-backup-v1") { "Unsupported backup file format." }
         val salt = Base64.getDecoder().decode(envelope.saltBase64)
         val iv = Base64.getDecoder().decode(envelope.ivBase64)
+        require(salt.size == SALT_BYTES && iv.size == IV_BYTES) { "Corrupted backup header." }
         val ciphertext = Base64.getDecoder().decode(envelope.ciphertextBase64)
 
         val key = deriveKey(passphrase, salt)
@@ -86,8 +88,16 @@ object CredentialBackupCrypto {
 
     private fun deriveKey(passphrase: String, salt: ByteArray): SecretKeySpec {
         val spec = PBEKeySpec(passphrase.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH_BITS)
-        val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-        val bytes = factory.generateSecret(spec).encoded
-        return SecretKeySpec(bytes, "AES")
+        return try {
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            val bytes = factory.generateSecret(spec).encoded
+            try {
+                SecretKeySpec(bytes, "AES")
+            } finally {
+                bytes.fill(0)
+            }
+        } finally {
+            spec.clearPassword()
+        }
     }
 }

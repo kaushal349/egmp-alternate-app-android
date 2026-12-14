@@ -53,6 +53,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,8 +65,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.bluewink.android.model.AppConfig
 import com.bluewink.android.model.AppTheme
 import com.bluewink.android.model.AuthConfig
@@ -92,6 +98,7 @@ fun SettingsScreen(
     onResetAll: () -> Unit,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var username by remember { mutableStateOf(state.config.auth.username) }
     var password by remember { mutableStateOf(state.config.auth.password) }
     var pin by remember { mutableStateOf(state.config.auth.pin) }
@@ -108,28 +115,32 @@ fun SettingsScreen(
     var confirmReset by remember { mutableStateOf(false) }
     var backupMode by remember { mutableStateOf<String?>(null) } // "export" or "restore"
     var backupPassphrase by remember { mutableStateOf("") }
-    var pendingRestoreContent by remember { mutableStateOf<String?>(null) }
+    var pendingEncryptedExport by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingRestoreContent by rememberSaveable { mutableStateOf<String?>(null) }
     var backupFeedback by remember { mutableStateOf<String?>(null) }
+    var isProcessingBackup by remember { mutableStateOf(false) }
 
     val createBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
-        val pass = backupPassphrase
-        backupPassphrase = ""
-        if (uri == null) return@rememberLauncherForActivityResult
-        val encrypted = onExportBackup(pass)
-        encrypted.onSuccess { payload ->
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(payload.toByteArray(Charsets.UTF_8))
+        val payload = pendingEncryptedExport
+        pendingEncryptedExport = null
+        if (uri == null || payload.isNullOrBlank()) return@rememberLauncherForActivityResult
+        scope.launch {
+            isProcessingBackup = true
+            val writeResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val out = context.contentResolver.openOutputStream(uri)
+                        ?: error("Unable to open backup destination")
+                    out.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
                 }
-            }.onSuccess {
-                backupFeedback = "Encrypted login backup saved!"
-            }.onFailure {
-                backupFeedback = "Could not write backup file."
             }
-        }.onFailure {
-            backupFeedback = it.message ?: "Backup failed."
+            isProcessingBackup = false
+            backupFeedback = if (writeResult.isSuccess) {
+                "Encrypted login backup saved!"
+            } else {
+                "Could not write backup file."
+            }
         }
     }
 
@@ -137,24 +148,48 @@ fun SettingsScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val raw = runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-        }.getOrNull()
-        if (raw.isNullOrBlank()) {
-            backupFeedback = "Could not read selected backup file."
-            return@rememberLauncherForActivityResult
+        scope.launch {
+            isProcessingBackup = true
+            val rawResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = context.contentResolver.openInputStream(uri)
+                        ?: error("Unable to open selected file")
+                    stream.use { input ->
+                        val maxBytes = 256 * 1024
+                        val buf = ByteArray(maxBytes + 1)
+                        var total = 0
+                        while (total < buf.size) {
+                            val read = input.read(buf, total, buf.size - total)
+                            if (read <= 0) break
+                            total += read
+                        }
+                        require(total in 1..maxBytes) { "Backup file is empty or too large." }
+                        String(buf, 0, total, Charsets.UTF_8)
+                    }
+                }
+            }
+            isProcessingBackup = false
+            rawResult.onSuccess { raw ->
+                pendingRestoreContent = raw
+                backupPassphrase = ""
+                backupMode = "restore"
+            }.onFailure {
+                backupFeedback = it.message ?: "Could not read selected backup file."
+            }
         }
-        pendingRestoreContent = raw
-        backupPassphrase = ""
-        backupMode = "restore"
     }
 
-    LaunchedEffect(state.config.auth, state.config.vin, state.config.licensePlate) {
+    // Separate LaunchedEffects so editing License Plate NEVER wipes unsaved Email/Password/PIN/VIN
+    LaunchedEffect(state.config.auth, state.config.vin) {
         username = state.config.auth.username
         password = state.config.auth.password
         pin = state.config.auth.pin
         vin = state.config.vin.orEmpty()
-        licensePlate = state.config.licensePlate
+    }
+    LaunchedEffect(state.config.licensePlate) {
+        if (state.config.licensePlate != licensePlate) {
+            licensePlate = state.config.licensePlate
+        }
     }
 
     LaunchedEffect(state.config.tempUnit, state.config.distanceUnit, state.config.theme, state.config.darkMode) {
@@ -238,8 +273,11 @@ fun SettingsScreen(
                                     text = state.car.vin,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontFamily = FontFamily.Monospace,
-                                    letterSpacing = 0.8.sp,
+                                    letterSpacing = 0.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                                 Icon(
                                     imageVector = Icons.Rounded.ContentCopy,
@@ -632,20 +670,38 @@ fun SettingsScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = backupPassphrase.length >= 4,
+                    enabled = backupPassphrase.length >= 4 && !isProcessingBackup,
                     onClick = {
+                        val pass = backupPassphrase
                         if (isExport) {
                             backupMode = null
-                            createBackupLauncher.launch("bluewink-backup.bwbackup")
+                            backupPassphrase = ""
+                            scope.launch {
+                                isProcessingBackup = true
+                                val encrypted = withContext(Dispatchers.Default) { onExportBackup(pass) }
+                                isProcessingBackup = false
+                                encrypted.onSuccess { payload ->
+                                    pendingEncryptedExport = payload
+                                    createBackupLauncher.launch("bluewink-backup.bwbackup")
+                                }.onFailure {
+                                    backupFeedback = it.message ?: "Encryption failed."
+                                }
+                            }
                         } else {
                             val raw = pendingRestoreContent.orEmpty()
-                            val pass = backupPassphrase
                             backupMode = null
                             backupPassphrase = ""
                             pendingRestoreContent = null
-                            onRestoreBackup(raw, pass)
-                                .onSuccess { backupFeedback = "Credentials & settings restored!" }
-                                .onFailure { backupFeedback = "Wrong passphrase or invalid backup file." }
+                            scope.launch {
+                                isProcessingBackup = true
+                                val result = withContext(Dispatchers.Default) { onRestoreBackup(raw, pass) }
+                                isProcessingBackup = false
+                                result.onSuccess {
+                                    backupFeedback = "Credentials & settings restored!"
+                                }.onFailure {
+                                    backupFeedback = "Wrong passphrase or invalid backup file."
+                                }
+                            }
                         }
                     },
                 ) {

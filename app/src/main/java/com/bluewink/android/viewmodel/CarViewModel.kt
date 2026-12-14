@@ -288,7 +288,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateLicensePlate(plate: String) {
-        val cleaned = plate.trim().uppercase()
+        val cleaned = plate.uppercase().take(12)
         val updatedConfig = _uiState.value.config.copy(licensePlate = cleaned)
         storage.saveConfig(updatedConfig)
         client?.updateConfig(updatedConfig)
@@ -298,7 +298,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun buildEncryptedBackup(passphrase: String): Result<String> = runCatching {
         val current = _uiState.value
         val payload = BluewinkBackupPayload(
-            config = current.config,
+            config = current.config.copy(licensePlate = current.config.licensePlate.trim()),
             parkingSettings = current.parkingSettings,
             watchdogSettings = current.watchdogSettings,
             maintenanceItems = current.maintenanceItems,
@@ -314,15 +314,31 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         if (restored.maintenanceItems.isNotEmpty()) {
             storage.saveMaintenanceItems(restored.maintenanceItems)
         }
+        val syncedClimate = resolveClimateSettings(_uiState.value.climateSettings, restored.config.tempUnit)
+        storage.saveClimateSettings(syncedClimate)
+        val hasAccount = restored.config.isDemo ||
+            restored.config.auth.username.isNotBlank() ||
+            restored.config.auth.refreshToken.isNotBlank()
+        if (!hasAccount) {
+            connectJob?.cancel()
+            refreshJob?.cancel()
+            client = null
+            storage.clearSession()
+        }
         _uiState.update {
             it.copy(
                 config = restored.config,
+                climateSettings = syncedClimate,
                 parkingSettings = restored.parkingSettings,
                 watchdogSettings = restored.watchdogSettings,
                 maintenanceItems = restored.maintenanceItems.ifEmpty { it.maintenanceItems },
+                car = if (hasAccount) it.car else null,
+                status = if (hasAccount) it.status else null,
+                isConnected = if (hasAccount) it.isConnected else false,
+                isDemo = if (hasAccount) it.isDemo else false,
             )
         }
-        if (restored.config.isDemo || restored.config.auth.username.isNotBlank() || restored.config.auth.refreshToken.isNotBlank()) {
+        if (hasAccount) {
             connect(restored.config, forceFreshLogin = true)
         }
     }

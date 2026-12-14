@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -41,7 +42,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -124,7 +125,7 @@ fun BluewinkApp(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: NavTab.STATUS.route
     val currentTab = NavTab.entries.firstOrNull { it.route == currentRoute } ?: NavTab.STATUS
-    var requestedDriveSection by remember { mutableIntStateOf(0) }
+    var requestedDriveSection by remember { mutableStateOf<Int?>(null) }
 
     fun navigateTo(tab: NavTab) {
         navController.navigate(tab.route) {
@@ -182,16 +183,17 @@ fun BluewinkApp(
     }
     val activity = LocalContext.current as? ComponentActivity
     DisposableEffect(isDark) {
+        val lightScrim = android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)
         activity?.enableEdgeToEdge(
             statusBarStyle = if (isDark) {
                 SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
             } else {
-                SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                SystemBarStyle.light(android.graphics.Color.TRANSPARENT, lightScrim)
             },
             navigationBarStyle = if (isDark) {
                 SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
             } else {
-                SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                SystemBarStyle.light(android.graphics.Color.TRANSPARENT, lightScrim)
             },
         )
         onDispose {}
@@ -254,7 +256,7 @@ fun BluewinkApp(
                 DriveScreen(
                     state = state,
                     requestedSectionIndex = requestedDriveSection,
-                    onSectionRequestHandled = { requestedDriveSection = 0 },
+                    onSectionRequestHandled = { requestedDriveSection = null },
                     onUpdateWatchdogSettings = { viewModel.updateWatchdogSettings(it) },
                     onMarkMaintenanceDone = { id, odo -> viewModel.markMaintenanceCompleted(id, odo) },
                     onAddManualTrip = { dist, startSoc, endSoc -> viewModel.addManualTrip(dist, startSoc, endSoc) },
@@ -331,7 +333,9 @@ private fun FloatingPillBottomBar(
                     val showParkedDot = tab == NavTab.PARKING && hasActiveParkedSpot && !selected
                     Surface(
                         modifier = Modifier
+                            .then(if (selected) Modifier.weight(1f, fill = false) else Modifier)
                             .animateContentSize()
+                            .defaultMinSize(minHeight = 44.dp)
                             .clip(RoundedCornerShape(100.dp))
                             .clickable { onSelectTab(tab) },
                         shape = RoundedCornerShape(100.dp),
@@ -339,8 +343,8 @@ private fun FloatingPillBottomBar(
                     ) {
                         Row(
                             modifier = Modifier.padding(
-                                horizontal = if (selected) 14.dp else 10.dp,
-                                vertical = 9.dp,
+                                horizontal = if (selected) 13.dp else 10.dp,
+                                vertical = 10.dp,
                             ),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center,
@@ -375,6 +379,8 @@ private fun FloatingPillBottomBar(
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.colorScheme.onPrimary,
                                     maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }

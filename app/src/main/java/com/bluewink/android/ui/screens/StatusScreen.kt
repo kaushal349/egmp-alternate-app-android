@@ -72,6 +72,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bluewink.android.model.BluelinkStatus
@@ -218,8 +219,11 @@ fun StatusScreen(
                                     style = MaterialTheme.typography.labelMedium,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold,
-                                    letterSpacing = 0.6.sp,
+                                    letterSpacing = 0.4.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(1f, fill = false),
                                 )
                                 Icon(
                                     imageVector = Icons.Rounded.ContentCopy,
@@ -603,7 +607,7 @@ private fun BatteryHeroGaugeCard(
     val tertiaryContainer = MaterialTheme.colorScheme.tertiaryContainer
     val onContainer = MaterialTheme.colorScheme.onPrimaryContainer
     val trackColor = onContainer.copy(alpha = 0.14f)
-    val arcColor = if (status.isCharging) Color(0xFF00C896) else primaryColor
+    val arcColor = if (status.isCharging) MaterialTheme.colorScheme.tertiary else primaryColor
 
     Card(
         modifier = Modifier.fillMaxWidth(),

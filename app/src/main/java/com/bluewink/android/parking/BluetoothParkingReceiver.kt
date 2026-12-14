@@ -48,29 +48,30 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         val deviceAddress = runCatching { device.address }.getOrNull()
         val eventTimeMs = System.currentTimeMillis()
 
-        // Record latest connect timestamp immediately so any in-flight disconnect GPS wait aborts cleanly
-        if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
-            lastConnectSignalMs = eventTimeMs
-        }
-
         val pendingResult = goAsync()
         receiverScope.launch {
             try {
+                val storage = runCatching { BluewinkStorage.getInstance(appContext) }.getOrNull() ?: return@launch
+                val settings = storage.loadParkingSettings()
+
+                // Match car Bluetooth device FIRST so AirPods/Watches never affect car connect/disconnect signals
+                if (!ParkingNavigationMath.matchesCarBluetoothDevice(
+                        deviceName = deviceName,
+                        deviceAddress = deviceAddress,
+                        settings = settings,
+                        requireAutoParkEnabled = false,
+                    )
+                ) {
+                    return@launch
+                }
+
+                // Signal matching car reconnect immediately (before acquiring mutex) so any in-flight GPS wait aborts
+                if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+                    lastConnectSignalMs = eventTimeMs
+                    lastHandledDisconnectMs = 0L
+                }
+
                 receiverMutex.withLock {
-                    val storage = runCatching { BluewinkStorage.getInstance(appContext) }.getOrNull() ?: return@withLock
-                    val settings = storage.loadParkingSettings()
-
-                    // Match car Bluetooth device independently of autoParkEnabled so watchdogs & auto-trips still work
-                    if (!ParkingNavigationMath.matchesCarBluetoothDevice(
-                            deviceName = deviceName,
-                            deviceAddress = deviceAddress,
-                            settings = settings,
-                            requireAutoParkEnabled = false,
-                        )
-                    ) {
-                        return@withLock
-                    }
-
                     when (action) {
                         BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
                             // Debounce simultaneous disconnects (e.g. car BT + wireless Android Auto USB dongle)
@@ -120,6 +121,7 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
 
         // If the car reconnected while we were waiting for GPS, abort pinning/watchdog so we don't fire while driving
         if (lastConnectSignalMs > disconnectTimeMs) {
+            lastHandledDisconnectMs = 0L
             return
         }
 

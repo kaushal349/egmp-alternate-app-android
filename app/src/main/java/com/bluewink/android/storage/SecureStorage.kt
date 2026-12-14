@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.io.IOException
+import java.security.GeneralSecurityException
 import java.security.KeyStore
 import com.bluewink.android.model.ActiveDriveSession
 import com.bluewink.android.model.AppConfig
@@ -54,19 +56,24 @@ class AndroidEncryptedStore private constructor(context: Context) : KeyValueStor
         fun createEncryptedPrefsWithRecovery(context: Context): SharedPreferences {
             return try {
                 createEncryptedPrefs(context)
-            } catch (_: Exception) {
-                // Recover from Android Keystore / Tink keyset corruption after OS updates instead of crash-looping
-                runCatching { context.deleteSharedPreferences(PREFS_FILE) }
-                runCatching {
-                    val ks = KeyStore.getInstance("AndroidKeyStore")
-                    ks.load(null)
-                    if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
-                        ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
-                    }
-                }
-                runCatching { createEncryptedPrefs(context) }
-                    .getOrElse { context.getSharedPreferences("${PREFS_FILE}_fallback", Context.MODE_PRIVATE) }
+            } catch (e: GeneralSecurityException) {
+                recreateEncryptedPrefs(context)
+            } catch (e: IOException) {
+                recreateEncryptedPrefs(context)
             }
+        }
+
+        private fun recreateEncryptedPrefs(context: Context): SharedPreferences {
+            // Recover from Android Keystore / Tink keyset corruption after OS updates without downgrading to plaintext
+            runCatching { context.deleteSharedPreferences(PREFS_FILE) }
+            runCatching {
+                val ks = KeyStore.getInstance("AndroidKeyStore")
+                ks.load(null)
+                if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                    ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                }
+            }
+            return createEncryptedPrefs(context)
         }
 
         fun createEncryptedPrefs(context: Context): SharedPreferences {

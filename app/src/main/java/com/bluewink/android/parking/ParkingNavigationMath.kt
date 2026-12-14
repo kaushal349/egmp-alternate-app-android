@@ -102,11 +102,11 @@ object ParkingNavigationMath {
 
     /**
      * Shortest signed angular delta in [-180, 180) from deviceHeadingDeg to targetBearingDeg.
-     * Positive means turn right (clockwise); negative means turn left (counter-clockwise).
+     * Uses floor-style positive modulo so unbounded unwrapped angles (e.g. 720°) never whip backward.
      */
     fun relativeBearingDegrees(targetBearingDeg: Double, deviceHeadingDeg: Double): Float {
-        val diff = ((targetBearingDeg - deviceHeadingDeg + 540.0) % 360.0) - 180.0
-        return diff.toFloat()
+        val positiveMod = (((targetBearingDeg - deviceHeadingDeg + 180.0) % 360.0) + 360.0) % 360.0
+        return (positiveMod - 180.0).toFloat()
     }
 
     /**

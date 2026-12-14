@@ -833,10 +833,11 @@ private fun ActiveParkedSpotSection(
         }
     }
 
-    // 2. PURE STREET-LEVEL OFFLINE MAP ON THE SAME SCREEN (Zero Duplicate Turn Text)
+    // 2. PURE STREET-LEVEL OFFLINE MAP ON THE SAME SCREEN (Zero Duplicate Turn Text, No Compass Recomposition Thrash)
     OfflineStreetMapCard(
         spot = spot,
-        telemetry = telemetry,
+        userLat = telemetry.latitude,
+        userLon = telemetry.longitude,
         darkMode = darkMode,
         isAlignedOrArrived = isAligned || hasArrived,
         onOpenExternalMaps = onOpenWalkingMaps,
@@ -1022,7 +1023,7 @@ private fun ActiveParkedSpotSection(
                         Icon(Icons.Rounded.Timer, contentDescription = null, modifier = Modifier.size(17.dp))
                     },
                     label = {
-                        Text(if (spot.timerEndAtMs != null) "Timer" else "Timer")
+                        Text(if (spot.timerEndAtMs != null) "Edit Timer" else "Timer")
                     },
                 )
                 AssistChip(
@@ -1042,37 +1043,6 @@ private fun ActiveParkedSpotSection(
                     )
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun FinderModePill(
-    label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    selected: Boolean,
-    contentColor: Color,
-    onClick: () -> Unit,
-) {
-    Surface(
-        modifier = Modifier
-            .clip(RoundedCornerShape(100.dp))
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(100.dp),
-        color = if (selected) contentColor.copy(alpha = 0.18f) else Color.Transparent,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Icon(icon, contentDescription = null, modifier = Modifier.size(14.dp), tint = contentColor)
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = contentColor,
-            )
         }
     }
 }
@@ -1234,153 +1204,6 @@ private fun CarPointerBeacon(
             }
         }
     }
-}
-
-@Composable
-private fun OfflineBreadcrumbRadar(
-    spot: ParkedSpot,
-    telemetry: LiveNavigationTelemetry,
-    headingDeg: Double,
-    distanceUnit: DistanceUnit,
-    accentColor: Color,
-    contentColor: Color,
-) {
-    val userLat = telemetry.latitude
-    val userLon = telemetry.longitude
-
-    val carOffset = if (userLat != null && userLon != null) {
-        ParkingNavigationMath.projectRelativeMeters(userLat, userLon, spot.latitude, spot.longitude)
-    } else {
-        0.0 to 0.0
-    }
-    val rawDist = hypot(carOffset.first, carOffset.second)
-    val radarRangeMeters = when {
-        rawDist <= 25.0 -> 30.0
-        rawDist <= 60.0 -> 75.0
-        rawDist <= 140.0 -> 175.0
-        rawDist <= 300.0 -> 350.0
-        else -> max(rawDist * 1.25, 500.0)
-    }
-
-    Box(
-        modifier = Modifier.size(188.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val radius = size.minDimension / 2f - 8.dp.toPx()
-
-            // Concentric radar circles
-            listOf(1.0f, 0.66f, 0.33f).forEach { factor ->
-                drawCircle(
-                    color = contentColor.copy(alpha = 0.16f),
-                    radius = radius * factor,
-                    center = center,
-                    style = Stroke(width = 1.5.dp.toPx()),
-                )
-            }
-            // Crosshairs
-            drawLine(
-                color = contentColor.copy(alpha = 0.12f),
-                start = Offset(center.x - radius, center.y),
-                end = Offset(center.x + radius, center.y),
-                strokeWidth = 1.dp.toPx(),
-            )
-            drawLine(
-                color = contentColor.copy(alpha = 0.12f),
-                start = Offset(center.x, center.y - radius),
-                end = Offset(center.x, center.y + radius),
-                strokeWidth = 1.dp.toPx(),
-            )
-
-            if (userLat != null && userLon != null) {
-                val headingRad = Math.toRadians(headingDeg)
-                fun worldToRadar(eastMeters: Double, northMeters: Double): Offset {
-                    // Rotate into heading-up coordinates so "up" is where the phone points
-                    val rx = eastMeters * cos(headingRad) - northMeters * sin(headingRad)
-                    val ry = eastMeters * sin(headingRad) + northMeters * cos(headingRad)
-                    val scale = (radius / radarRangeMeters).toFloat()
-                    return Offset(
-                        x = center.x + (rx * scale).toFloat(),
-                        y = center.y - (ry * scale).toFloat(),
-                    )
-                }
-
-                // Draw walking breadcrumb trail clipped strictly inside radar circle
-                if (telemetry.breadcrumbs.size >= 2) {
-                    val radarClip = Path().apply {
-                        addOval(Rect(center = center, radius = radius))
-                    }
-                    clipPath(radarClip) {
-                        val trailPath = Path()
-                        telemetry.breadcrumbs.forEachIndexed { idx, (lat, lon) ->
-                            val (e, n) = ParkingNavigationMath.projectRelativeMeters(userLat, userLon, lat, lon)
-                            val pt = worldToRadar(e, n)
-                            if (idx == 0) trailPath.moveTo(pt.x, pt.y) else trailPath.lineTo(pt.x, pt.y)
-                        }
-                        drawPath(
-                            path = trailPath,
-                            color = accentColor.copy(alpha = 0.45f),
-                            style = Stroke(
-                                width = 3.dp.toPx(),
-                                cap = StrokeCap.Round,
-                                join = StrokeJoin.Round,
-                            ),
-                        )
-                    }
-                }
-
-                // Direct guide line from user to car
-                val carPt = worldToRadar(carOffset.first, carOffset.second)
-                val clampedCarPt = clampToCircle(center, carPt, radius - 6.dp.toPx())
-                drawLine(
-                    color = accentColor.copy(alpha = 0.5f),
-                    start = center,
-                    end = clampedCarPt,
-                    strokeWidth = 2.dp.toPx(),
-                    cap = StrokeCap.Round,
-                )
-
-                // Parked Car Pin
-                drawCircle(
-                    color = accentColor,
-                    radius = 9.dp.toPx(),
-                    center = clampedCarPt,
-                )
-                drawCircle(
-                    color = Color.White,
-                    radius = 4.dp.toPx(),
-                    center = clampedCarPt,
-                )
-            }
-
-            // You (center dot)
-            drawCircle(
-                color = contentColor,
-                radius = 6.dp.toPx(),
-                center = center,
-            )
-        }
-
-        // Subtle scale badge at bottom of radar
-        Text(
-            text = "Ring: ${ParkingNavigationMath.formatDistance(radarRangeMeters, distanceUnit)}",
-            style = MaterialTheme.typography.labelSmall,
-            color = contentColor.copy(alpha = 0.7f),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 2.dp),
-        )
-    }
-}
-
-private fun clampToCircle(center: Offset, point: Offset, maxRadius: Float): Offset {
-    val dx = point.x - center.x
-    val dy = point.y - center.y
-    val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-    if (dist <= maxRadius || dist == 0f) return point
-    val ratio = maxRadius / dist
-    return Offset(center.x + dx * ratio, center.y + dy * ratio)
 }
 
 @Composable

@@ -335,15 +335,26 @@ fun themeSwatchColor(theme: AppTheme): Color = when (theme) {
     AppTheme.AMETHYST -> Color(0xFF8B5CF6)
 }
 
-fun resolveColorScheme(theme: AppTheme, darkTheme: Boolean): ColorScheme = when (theme) {
-    AppTheme.OCEAN -> if (darkTheme) OceanDark else OceanLight
-    AppTheme.EMERALD -> if (darkTheme) EmeraldDark else EmeraldLight
-    AppTheme.MIDNIGHT_OLED -> if (darkTheme) MidnightOledDark else MidnightOledLight
-    AppTheme.SUNSET -> if (darkTheme) SunsetDark else SunsetLight
-    AppTheme.IONIQ_N -> if (darkTheme) IoniqNDark else IoniqNLight
-    AppTheme.SHOOTING_STAR -> if (darkTheme) ShootingStarDark else ShootingStarLight
-    AppTheme.DIGITAL_TEAL -> if (darkTheme) DigitalTealDark else DigitalTealLight
-    AppTheme.AMETHYST -> if (darkTheme) AmethystDark else AmethystLight
+fun resolveColorScheme(theme: AppTheme, darkTheme: Boolean): ColorScheme {
+    val base = when (theme) {
+        AppTheme.OCEAN -> if (darkTheme) OceanDark else OceanLight
+        AppTheme.EMERALD -> if (darkTheme) EmeraldDark else EmeraldLight
+        AppTheme.MIDNIGHT_OLED -> if (darkTheme) MidnightOledDark else MidnightOledLight
+        AppTheme.SUNSET -> if (darkTheme) SunsetDark else SunsetLight
+        AppTheme.IONIQ_N -> if (darkTheme) IoniqNDark else IoniqNLight
+        AppTheme.SHOOTING_STAR -> if (darkTheme) ShootingStarDark else ShootingStarLight
+        AppTheme.DIGITAL_TEAL -> if (darkTheme) DigitalTealDark else DigitalTealLight
+        AppTheme.AMETHYST -> if (darkTheme) AmethystDark else AmethystLight
+    }
+    return base.copy(
+        background = base.surface,
+        onBackground = base.onSurface,
+        surfaceContainerLowest = base.surface,
+        surfaceContainerLow = base.surfaceVariant.copy(alpha = 0.45f),
+        surfaceContainer = base.surfaceVariant.copy(alpha = 0.65f),
+        surfaceContainerHigh = base.surfaceVariant.copy(alpha = 0.85f),
+        surfaceContainerHighest = base.surfaceVariant,
+    )
 }
 
 @Composable
