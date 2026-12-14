@@ -46,7 +46,55 @@ class AbrpRouteEngineTest {
         assertEquals(350, AbrpRouteEngine.parsePowerKw("50 kW; 150 kW; 350 kW"))
         assertEquals(350, AbrpRouteEngine.parsePowerKw("150;350"))
         assertEquals(11, AbrpRouteEngine.parsePowerKw("11 kW"))
+        assertEquals(1, AbrpRouteEngine.parsePowerKw("500 W"))
+        assertNull(AbrpRouteEngine.parsePowerKw("240 V / 32 A"))
+        assertNull(AbrpRouteEngine.parsePowerKw("48 A"))
         assertEquals(null, AbrpRouteEngine.parsePowerKw(""))
+    }
+
+    @Test
+    fun rejectsSlowAcRivianWaypointAndNegativeSocketTags() {
+        val rivianWaypoint = JsonObject(
+            mapOf(
+                "brand" to JsonPrimitive("Rivian"),
+                "name" to JsonPrimitive("Rivian Waypoint"),
+                "socket:type1" to JsonPrimitive("4"),
+            ),
+        )
+        assertNull(AbrpRouteEngine.parseOsmChargerCandidate(37.0, -122.0, rivianWaypoint))
+
+        val negativeSocket = JsonObject(
+            mapOf(
+                "name" to JsonPrimitive("Hotel L2"),
+                "socket:type1_combo" to JsonPrimitive("no"),
+                "socket:ccs" to JsonPrimitive("0"),
+            ),
+        )
+        assertNull(AbrpRouteEngine.parseOsmChargerCandidate(37.0, -122.0, negativeSocket))
+    }
+
+    @Test
+    fun handlesMarginalStartSocJustAboveBufferOnHighwayTrip() = runBlocking {
+        val a = PlaceSuggestion("Start", "", 37.77, -122.41)
+        val b = PlaceSuggestion("End", "", 36.77, -121.41)
+        val pts = listOf(RouteGeoPoint(37.77, -122.41, 0.0), RouteGeoPoint(36.77, -121.41, 120.0))
+        val plan = AbrpRouteEngine.simulateRouteWithChargers(
+            origin = a,
+            destination = b,
+            roadRoute = RoadRouteResult(distanceMiles = 120.0, durationMinutes = 110, points = pts),
+            startSocPercent = 15.3,
+            arrivalBufferPercent = 15,
+            chargeToPercent = 80,
+            batteryCapacityKwh = 77.4,
+            speed = CruisingSpeed.HIGHWAY_70,
+            weather = WeatherCondition.MILD,
+            preferredChargerTier = ChargerSpeedTier.FAST_800V,
+            networkFilter = ChargerNetworkFilter.ANY_FAST,
+            chargerResolver = { _, _, _, _ -> null },
+        )
+        assertTrue("Starting at 15.3% with 15% buffer must insert near-origin charge stop", plan.stops.isNotEmpty())
+        assertEquals(0, plan.stops.first().atRouteMile)
+        assertTrue("Arrival SoC should respect buffer after charging", plan.arrivalSocPercent >= 15)
     }
 
     @Test

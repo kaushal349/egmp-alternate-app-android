@@ -552,8 +552,9 @@ class BluelinkUsaClient(
                 throw IllegalStateException("Command poll failed (HTTP ${resp.code})")
             }
             if (statusStr == "SUCCESS") {
-                val updatedStatus = fetchCarStatus(current.car.id, forceUpdate = false, includeLocation = false)
-                val updated = mergeStatusSafely(current, updatedStatus, forceUpdate = false, now = System.currentTimeMillis())
+                val latest = session ?: current
+                val updatedStatus = fetchCarStatus(latest.car.id, forceUpdate = false, includeLocation = false)
+                val updated = mergeStatusSafely(latest, updatedStatus, forceUpdate = false, now = System.currentTimeMillis())
                 session = updated
                 storage.saveSession(updated)
                 return CommandResult(isSuccess = true, status = updated.status)

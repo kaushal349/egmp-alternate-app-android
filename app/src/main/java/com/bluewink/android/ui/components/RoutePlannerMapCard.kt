@@ -241,9 +241,12 @@ fun RoutePlannerMapCard(
         mapView.invalidate()
     }
 
-    // Fit camera safely AFTER first layout (guards against width == 0 race on initial render)
-    LaunchedEffect(routeBoundingBox, fitTrigger) {
-        val box = routeBoundingBox ?: return@LaunchedEffect
+    // Fit camera safely AFTER first layout using DisposableEffect (never mutate mOnFirstLayoutListeners inside callback)
+    DisposableEffect(mapView, routeBoundingBox, fitTrigger) {
+        val box = routeBoundingBox
+        if (box == null) {
+            return@DisposableEffect onDispose {}
+        }
         val density = appContext.resources.displayMetrics.density
         val padPx = (36 * density).toInt()
         val applyFit = {
@@ -251,16 +254,18 @@ fun RoutePlannerMapCard(
                 runCatching { mapView.zoomToBoundingBox(box, fitTrigger > 0, padPx) }
             }
         }
-        if (mapView.isLayoutOccurred && mapView.width > 0 && mapView.height > 0) {
-            applyFit()
+        var listener: MapView.OnFirstLayoutListener? = null
+        if (mapView.isLayoutOccurred) {
+            mapView.post { applyFit() }
         } else {
-            val listener = object : MapView.OnFirstLayoutListener {
-                override fun onFirstLayout(v: android.view.View?, left: Int, top: Int, right: Int, bottom: Int) {
-                    mapView.removeOnFirstLayoutListener(this)
-                    mapView.post { applyFit() }
-                }
+            listener = MapView.OnFirstLayoutListener { _, _, _, _, _ ->
+                // Do NOT call removeOnFirstLayoutListener inside callback (osmdroid iterates LinkedList and clears automatically)
+                mapView.post { applyFit() }
             }
             mapView.addOnFirstLayoutListener(listener)
+        }
+        onDispose {
+            listener?.let { runCatching { mapView.removeOnFirstLayoutListener(it) } }
         }
     }
 

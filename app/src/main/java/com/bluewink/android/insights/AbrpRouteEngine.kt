@@ -242,8 +242,9 @@ object AbrpRouteEngine {
             )
         }
 
-        // Immediate charging stop near origin if starting at or below arrival buffer
-        if (soc <= buffer) {
+        // Immediate charging stop near origin if starting at/below buffer or within 1 mi of buffer on a highway trip
+        val initialSafeMiles = (soc - buffer) * milesPerSocPercent
+        if (soc <= buffer || (initialSafeMiles <= 1.0 && baseRoadDistance > 6.0)) {
             val neededForAll = buffer + (baseRoadDistance / milesPerSocPercent) + 3.0
             val targetSoc = min(maxChargeTarget, max(soc + 15.0, neededForAll)).coerceAtMost(95.0)
             val station = try {
@@ -765,16 +766,18 @@ object AbrpRouteEngine {
     }
 
     internal fun parseOsmChargerCandidate(lat: Double, lon: Double, tags: JsonObject): ChargerCandidate? {
-        val brand = tags.str("brand") ?: tags.str("network") ?: tags.str("operator") ?: ""
-        val name = tags.str("name") ?: brand.ifBlank { "DC Fast Charger" }
-        val combined = "$name $brand".lowercase(Locale.US)
+        val brandTag = tags.str("brand").orEmpty()
+        val networkTag = tags.str("network").orEmpty()
+        val operatorTag = tags.str("operator").orEmpty()
+        val displayBrand = networkTag.ifBlank { brandTag.ifBlank { operatorTag } }
+        val name = tags.str("name") ?: displayBrand.ifBlank { "DC Fast Charger" }
+        val combined = "$name $brandTag $networkTag $operatorTag".lowercase(Locale.US)
 
-        val hasCcs = tags.containsKey("socket:type1_combo") || tags.containsKey("socket:ccs") ||
-            tags.containsKey("socket:type2_combo")
-        val hasSuperchargerSocket = tags.containsKey("socket:tesla_supercharger") ||
-            tags.containsKey("socket:tesla_supercharger_ccs")
-        val hasNacs = tags.containsKey("socket:nacs") || hasSuperchargerSocket
-        val hasChademo = tags.containsKey("socket:chademo")
+        val hasCcs = tags.hasActiveTag("socket:type1_combo") || tags.hasActiveTag("socket:ccs") ||
+            tags.hasActiveTag("socket:type2_combo")
+        val hasSuperchargerSocket = tags.hasActiveTag("socket:tesla_supercharger") ||
+            tags.hasActiveTag("socket:tesla_supercharger_ccs")
+        val hasChademo = tags.hasActiveTag("socket:chademo")
 
         val parsedKw = listOfNotNull(
             parsePowerKw(tags.str("socket:type1_combo:output")),
@@ -804,7 +807,7 @@ object AbrpRouteEngine {
         val inferredKw = parsedKw ?: when {
             combined.contains("electrify america") || combined.contains("ionna") -> 350
             isTeslaSupercharger -> 250
-            combined.contains("evgo") || combined.contains("rivian") -> 200
+            combined.contains("evgo") || combined.contains("rivian adventure") -> 200
             hasCcs || hasSuperchargerSocket -> 150
             hasChademo -> 50
             else -> 0
@@ -826,7 +829,7 @@ object AbrpRouteEngine {
 
         return ChargerCandidate(
             name = name,
-            network = brand.ifBlank { if (isTeslaSupercharger) "Tesla Supercharger" else "DC Fast Charging" },
+            network = displayBrand.ifBlank { if (isTeslaSupercharger) "Tesla Supercharger" else "DC Fast Charging" },
             addressHint = addrParts.joinToString(", "),
             latitude = lat,
             longitude = lon,
@@ -842,13 +845,13 @@ object AbrpRouteEngine {
         val segments = raw.split(Regex("[;,/]"))
         val values = segments.mapNotNull { seg ->
             val trimmed = seg.trim()
-            val match = Regex("(\\d+(?:\\.\\d+)?)").find(trimmed) ?: return@mapNotNull null
-            val num = match.groupValues[1].toDoubleOrNull() ?: return@mapNotNull null
             val lower = trimmed.lowercase(Locale.US)
+            val match = Regex("(\\d+(?:\\.\\d+)?)").find(lower) ?: return@mapNotNull null
+            val num = match.groupValues[1].toDoubleOrNull() ?: return@mapNotNull null
             when {
                 lower.contains("kw") -> num.roundToInt()
-                lower.contains("w") && num >= 1_000 -> (num / 1000.0).roundToInt()
-                num >= 1 -> num.roundToInt()
+                lower.contains("w") -> (num / 1000.0).roundToInt()
+                Regex("^\\d+(?:\\.\\d+)?$").matches(trimmed) && num >= 1 -> num.roundToInt()
                 else -> null
             }
         }
@@ -897,6 +900,11 @@ object AbrpRouteEngine {
 
     private fun JsonObject.str(key: String): String? =
         (this[key] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() && it != "null" }
+
+    private fun JsonObject.hasActiveTag(key: String): Boolean {
+        val value = str(key)?.lowercase(Locale.US) ?: return false
+        return value !in setOf("no", "0", "false", "none")
+    }
 
     private fun JsonElement.asDoubleOrNull(): Double? =
         (this as? JsonPrimitive)?.content?.toDoubleOrNull()

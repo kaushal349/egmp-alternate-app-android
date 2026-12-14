@@ -116,6 +116,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     private var client: BluelinkClient? = null
     private var connectJob: Job? = null
     private var refreshJob: Job? = null
+    private var commandJob: Job? = null
     private var originSearchJob: Job? = null
     private var destSearchJob: Job? = null
     private var locateOriginJob: Job? = null
@@ -160,6 +161,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun connect(config: AppConfig, forceFreshLogin: Boolean = true) {
         connectJob?.cancel()
         refreshJob?.cancel()
+        commandJob?.cancel()
         connectJob = viewModelScope.launch {
             storage.saveConfig(config)
             val syncedClimate = resolveClimateSettings(_uiState.value.climateSettings, config.tempUnit)
@@ -168,6 +170,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                     config = config,
                     climateSettings = syncedClimate,
                     isLoading = true,
+                    isRefreshing = false,
+                    activeCommand = null,
                     error = null,
                     carOptions = emptyList(),
                     car = if (forceFreshLogin) null else it.car,
@@ -388,6 +392,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         if (!hasAccount) {
             connectJob?.cancel()
             refreshJob?.cancel()
+            commandJob?.cancel()
             client = null
             storage.clearSession()
         }
@@ -402,6 +407,9 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                 status = if (hasAccount) it.status else null,
                 isConnected = if (hasAccount) it.isConnected else false,
                 isDemo = if (hasAccount) it.isDemo else false,
+                isLoading = if (hasAccount) it.isLoading else false,
+                isRefreshing = if (hasAccount) it.isRefreshing else false,
+                activeCommand = if (hasAccount) it.activeCommand else null,
             )
         }
         if (hasAccount) {
@@ -431,6 +439,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectAndReset() {
         connectJob?.cancel()
         refreshJob?.cancel()
+        commandJob?.cancel()
         originSearchJob?.cancel()
         destSearchJob?.cancel()
         locateOriginJob?.cancel()
@@ -759,9 +768,11 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updatePlannerOriginQuery(query: String) {
         locateOriginJob?.cancel()
+        routePlanJob?.cancel()
         _uiState.update {
             it.copy(
                 isLocatingOrigin = false,
+                isPlanningRoute = false,
                 planner = it.planner.copy(originQuery = query, selectedOrigin = null),
             )
         }
@@ -771,10 +782,12 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun selectPlannerOrigin(place: PlaceSuggestion) {
         locateOriginJob?.cancel()
         originSearchJob?.cancel()
+        routePlanJob?.cancel()
         val label = if (place.subtitle.isNotBlank()) "${place.displayName}, ${place.subtitle}" else place.displayName
         _uiState.update {
             it.copy(
                 isLocatingOrigin = false,
+                isPlanningRoute = false,
                 originSuggestions = emptyList(),
                 planner = it.planner.copy(originQuery = label, selectedOrigin = place),
             )
@@ -782,17 +795,23 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updatePlannerDestinationQuery(query: String) {
+        routePlanJob?.cancel()
         _uiState.update {
-            it.copy(planner = it.planner.copy(destinationQuery = query, selectedDestination = null))
+            it.copy(
+                isPlanningRoute = false,
+                planner = it.planner.copy(destinationQuery = query, selectedDestination = null),
+            )
         }
         searchDestinationPlaces(query)
     }
 
     fun selectPlannerDestination(place: PlaceSuggestion) {
         destSearchJob?.cancel()
+        routePlanJob?.cancel()
         val label = if (place.subtitle.isNotBlank()) "${place.displayName}, ${place.subtitle}" else place.displayName
         _uiState.update {
             it.copy(
+                isPlanningRoute = false,
                 destinationSuggestions = emptyList(),
                 planner = it.planner.copy(destinationQuery = label, selectedDestination = place),
             )
@@ -803,10 +822,12 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         locateOriginJob?.cancel()
         originSearchJob?.cancel()
         destSearchJob?.cancel()
+        routePlanJob?.cancel()
         _uiState.update { state ->
             val p = state.planner
             state.copy(
                 isLocatingOrigin = false,
+                isPlanningRoute = false,
                 originSuggestions = emptyList(),
                 destinationSuggestions = emptyList(),
                 planner = p.copy(
@@ -1009,8 +1030,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                         routePlan = plan,
                         routePlanError = null,
                         planner = it.planner.copy(
-                            selectedOrigin = origin,
-                            selectedDestination = destination,
+                            selectedOrigin = if (it.planner.originQuery == p.originQuery) origin else it.planner.selectedOrigin,
+                            selectedDestination = if (it.planner.destinationQuery == p.destinationQuery) destination else it.planner.selectedDestination,
                         ),
                     )
                 }
@@ -1035,7 +1056,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     private fun runCommand(name: String, block: suspend (BluelinkClient) -> CommandResult) {
         val activeClient = client ?: return
         if (_uiState.value.activeCommand != null) return
-        viewModelScope.launch {
+        commandJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     activeCommand = name,
