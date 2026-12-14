@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.security.KeyStore
 import com.bluewink.android.model.ActiveDriveSession
 import com.bluewink.android.model.AppConfig
 import com.bluewink.android.model.CachedSession
@@ -25,8 +26,8 @@ interface KeyValueStore {
     fun remove(key: String)
 }
 
-class AndroidEncryptedStore(context: Context) : KeyValueStore {
-    private val prefs: SharedPreferences = createEncryptedPrefs(context.applicationContext)
+class AndroidEncryptedStore private constructor(context: Context) : KeyValueStore {
+    private val prefs: SharedPreferences = createEncryptedPrefsWithRecovery(context.applicationContext)
 
     override fun getString(key: String): String? = prefs.getString(key, null)
 
@@ -47,6 +48,24 @@ class AndroidEncryptedStore(context: Context) : KeyValueStore {
         fun getOrCreate(context: Context): AndroidEncryptedStore {
             return instance ?: synchronized(this) {
                 instance ?: AndroidEncryptedStore(context.applicationContext).also { instance = it }
+            }
+        }
+
+        fun createEncryptedPrefsWithRecovery(context: Context): SharedPreferences {
+            return try {
+                createEncryptedPrefs(context)
+            } catch (_: Exception) {
+                // Recover from Android Keystore / Tink keyset corruption after OS updates instead of crash-looping
+                runCatching { context.deleteSharedPreferences(PREFS_FILE) }
+                runCatching {
+                    val ks = KeyStore.getInstance("AndroidKeyStore")
+                    ks.load(null)
+                    if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                        ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                    }
+                }
+                runCatching { createEncryptedPrefs(context) }
+                    .getOrElse { context.getSharedPreferences("${PREFS_FILE}_fallback", Context.MODE_PRIVATE) }
             }
         }
 

@@ -120,14 +120,27 @@ class PostParkWatchdogWorker(
             }
         }
 
-        // 2. Forgot-to-Lock / Open-Door Watchdog
-        val lockIssues = EvInsightsCalculator.evaluatePostParkAlerts(status, watchdogSettings)
-        if (lockIssues.isNotEmpty()) {
-            WatchdogNotificationHelper.showLockWatchdogAlert(applicationContext, carName, lockIssues)
+        // 2. Forgot-to-Lock / Open-Door Watchdog (skip if server telemetry predates parking, e.g. underground garage)
+        val activeSpot = storage.loadActiveParkedSpot()
+        val telemetryIsPostPark = activeSpot == null ||
+            status.lastRemoteStatusCheckMs <= 0L ||
+            status.lastRemoteStatusCheckMs >= (activeSpot.parkedAtMs - 60_000L)
+        if (telemetryIsPostPark) {
+            val lockIssues = EvInsightsCalculator.evaluatePostParkAlerts(status, watchdogSettings)
+            if (lockIssues.isNotEmpty()) {
+                WatchdogNotificationHelper.showLockWatchdogAlert(applicationContext, carName, lockIssues)
+            }
         }
 
-        // 3. Refine the most recent pending auto-logged trip using its own saved startOdometer & unit
-        refinePendingTrip(storage, status.odometer, status.soc, config.distanceUnit, watchdogSettings)
+        // 3. Refine the most recent pending auto-logged trip (only if ended within last 2 hours)
+        refinePendingTrip(
+            storage = storage,
+            endOdometer = status.odometer,
+            endSoc = status.soc,
+            statusTimestampMs = status.lastRemoteStatusCheckMs,
+            endUnit = config.distanceUnit,
+            settings = watchdogSettings,
+        )
 
         // 4. If plugged in or charging, evaluate & start Charge Target / Idle-Fee Monitor
         val prevChargeState = storage.loadChargeAlertState()
@@ -153,11 +166,21 @@ class PostParkWatchdogWorker(
         storage: BluewinkStorage,
         endOdometer: Int,
         endSoc: Double,
+        statusTimestampMs: Long,
         endUnit: DistanceUnit,
         settings: WatchdogSettings,
     ) {
         val trips = storage.loadTripHistory()
         val pending = trips.firstOrNull { it.pendingBluelinkSync } ?: return
+        val now = System.currentTimeMillis()
+        // Never overwrite an old multi-day pending trip with today's odometer/SoC
+        if ((now - pending.endedAtMs) > 2 * 60 * 60_000L) {
+            storage.upsertTripRecord(pending.copy(pendingBluelinkSync = false))
+            return
+        }
+        if (statusTimestampMs > 0L && statusTimestampMs < pending.startedAtMs) {
+            return
+        }
 
         val startMiles = if (pending.startOdometer > 0) {
             if (pending.startOdometerUnit == DistanceUnit.KM) {

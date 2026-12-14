@@ -16,6 +16,10 @@
 }
 
 # Tink / AndroidX Security Crypto compile-time annotations
+-keepclassmembers enum com.bluewink.android.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
 -dontwarn com.google.errorprone.annotations.**
 
 # OkHttp
@@ -25,3 +29,7 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# osmdroid (OpenStreetMap offline tile cache)
+-dontwarn org.osmdroid.**
+-keep class org.osmdroid.** { *; }

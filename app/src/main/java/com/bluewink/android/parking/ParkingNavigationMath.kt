@@ -138,6 +138,21 @@ object ParkingNavigationMath {
         return directions[index]
     }
 
+    /** Plain-English turn guidance from relative angle in [-180, 180). */
+    fun turnGuidanceText(relativeBearingDeg: Float): String {
+        val absAngle = abs(relativeBearingDeg)
+        return when {
+            absAngle <= 15f -> "Straight ahead"
+            absAngle <= 45f -> if (relativeBearingDeg > 0f) "Slightly to your right" else "Slightly to your left"
+            absAngle <= 135f -> if (relativeBearingDeg > 0f) "Turn right" else "Turn left"
+            else -> "Behind you — turn around"
+        }
+    }
+
+    fun isAlignedWithCar(relativeBearingDeg: Float?, toleranceDeg: Float = 15f): Boolean {
+        return relativeBearingDeg != null && abs(relativeBearingDeg) <= toleranceDeg
+    }
+
     fun formatDistance(meters: Double, unit: DistanceUnit): String {
         val safeMeters = meters.coerceAtLeast(0.0)
         return when (unit) {

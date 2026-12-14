@@ -24,6 +24,24 @@ class ParkingTimerReceiver : BroadcastReceiver() {
     }
 }
 
+class ParkingQuickActionReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != ACTION_SET_ONE_HOUR_TIMER) return
+        val appContext = context.applicationContext
+        val storage = runCatching { BluewinkStorage.getInstance(appContext) }.getOrNull() ?: return
+        val active = storage.loadActiveParkedSpot() ?: return
+        val endMs = System.currentTimeMillis() + 60 * 60_000L
+        storage.saveActiveParkedSpot(active.copy(timerEndAtMs = endMs))
+        ParkingTimerScheduler.schedule(appContext, endMs)
+        ParkingNotificationHelper.cancelParkedNotification(appContext)
+        ParkingEventBus.notifyUpdated()
+    }
+
+    companion object {
+        const val ACTION_SET_ONE_HOUR_TIMER = "com.bluewink.android.ACTION_SET_ONE_HOUR_TIMER"
+    }
+}
+
 object ParkingTimerScheduler {
     private const val REQUEST_CODE = 4199
 

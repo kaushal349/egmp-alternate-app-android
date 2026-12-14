@@ -1,9 +1,15 @@
 package com.bluewink.android.ui.screens
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +20,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -70,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -83,6 +91,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.bluewink.android.insights.ChargerSpeedTier
 import com.bluewink.android.insights.CruisingSpeed
 import com.bluewink.android.insights.EvInsightsCalculator
@@ -96,6 +105,7 @@ import com.bluewink.android.model.TempUnit
 import com.bluewink.android.model.TripRecord
 import com.bluewink.android.model.TwelveVoltSample
 import com.bluewink.android.model.WatchdogSettings
+import com.bluewink.android.parking.BluetoothParkingHelper
 import com.bluewink.android.viewmodel.CarUiState
 import java.text.NumberFormat
 import java.time.Instant
@@ -117,12 +127,21 @@ private val CHARGE_TARGET_OPTIONS = listOf(70, 80, 90, 100)
 @Composable
 fun DriveScreen(
     state: CarUiState,
+    requestedSectionIndex: Int = 0,
+    onSectionRequestHandled: () -> Unit = {},
     onUpdateWatchdogSettings: (WatchdogSettings) -> Unit,
     onMarkMaintenanceDone: (String, Int) -> Unit,
     onAddManualTrip: (Double, Double?, Double?) -> Unit,
     onClearTrips: () -> Unit,
 ) {
     var selectedSection by remember { mutableStateOf(DriveSection.PLANNER) }
+
+    LaunchedEffect(requestedSectionIndex) {
+        if (requestedSectionIndex in DriveSection.entries.indices && requestedSectionIndex != 0) {
+            selectedSection = DriveSection.entries[requestedSectionIndex]
+            onSectionRequestHandled()
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -131,31 +150,54 @@ fun DriveScreen(
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Clean 3-pill section switcher
-        Row(
+        // Sleek Pill Segmented Switcher
+        Surface(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            shape = RoundedCornerShape(100.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
         ) {
-            DriveSection.entries.forEach { section ->
-                val icon = when (section) {
-                    DriveSection.PLANNER -> Icons.Rounded.Route
-                    DriveSection.TRIPS -> Icons.Rounded.Timeline
-                    DriveSection.HEALTH -> Icons.Rounded.HealthAndSafety
+            Row(
+                modifier = Modifier.padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                DriveSection.entries.forEach { section ->
+                    val isSelected = selectedSection == section
+                    val icon = when (section) {
+                        DriveSection.PLANNER -> Icons.Rounded.Route
+                        DriveSection.TRIPS -> Icons.Rounded.Timeline
+                        DriveSection.HEALTH -> Icons.Rounded.HealthAndSafety
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(100.dp))
+                            .clickable { selectedSection = section },
+                        shape = RoundedCornerShape(100.dp),
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = section.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
-                FilterChip(
-                    selected = selectedSection == section,
-                    onClick = { selectedSection = section },
-                    leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = {
-                        Text(
-                            text = section.label,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    modifier = Modifier.weight(1f),
-                )
             }
         }
 
@@ -244,15 +286,18 @@ private fun JourneyPlannerSection(state: CarUiState) {
         }
     }
 
-    // Real-World Range Hero Card
+    // Real-World Range Gradient Hero Card
+    val plannerGradStart = MaterialTheme.colorScheme.primaryContainer
+    val plannerGradEnd = MaterialTheme.colorScheme.secondaryContainer
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(26.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+        shape = RoundedCornerShape(28.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .background(Brush.linearGradient(listOf(plannerGradStart, plannerGradEnd)))
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -904,8 +949,29 @@ private fun HealthAndWatchdogsSection(
     onUpdateWatchdogSettings: (WatchdogSettings) -> Unit,
     onMarkMaintenanceDone: (String, Int) -> Unit,
 ) {
+    val context = LocalContext.current
     val settings = state.watchdogSettings
     val distanceUnit = state.config.distanceUnit
+
+    var hasNotifPerm by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED,
+        )
+    }
+    var hasBtPerm by remember { mutableStateOf(BluetoothParkingHelper.hasBluetoothPermission(context)) }
+    val watchdogPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+    ) {
+        hasNotifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        hasBtPerm = BluetoothParkingHelper.hasBluetoothPermission(context)
+    }
+    val anyWatchdogActive = settings.lockWatchdogEnabled ||
+        settings.chargeTargetAlertEnabled ||
+        settings.twelveVoltAlertEnabled ||
+        settings.autoTripLogEnabled
+    val missingWatchdogPerms = anyWatchdogActive && (!hasNotifPerm || !hasBtPerm)
     val validCurrent12v = state.status?.twelveSoc?.takeIf { it in 1..100 }
     val currentlyParked = state.status?.engineOn != true
     val twelveVoltAnalysis = remember(state.twelveVoltHistory, validCurrent12v, settings.twelveVoltLowThreshold, currentlyParked) {
@@ -1014,6 +1080,40 @@ private fun HealthAndWatchdogsSection(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                 )
+            }
+
+            if (missingWatchdogPerms) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "Allow Notifications & Bluetooth so watchdogs can alert you when you park or finish charging.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                val perms = buildList {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        add(Manifest.permission.POST_NOTIFICATIONS)
+                                    }
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        add(Manifest.permission.BLUETOOTH_CONNECT)
+                                    }
+                                }.toTypedArray()
+                                if (perms.isNotEmpty()) watchdogPermLauncher.launch(perms)
+                            },
+                        ) {
+                            Text("Grant Watchdog Permissions", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
             }
 
             WatchdogToggleRow(
@@ -1260,6 +1360,8 @@ private fun EnergyRatesBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -1325,6 +1427,8 @@ private fun ManualTripBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {

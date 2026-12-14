@@ -13,6 +13,16 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -27,6 +37,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -51,6 +62,7 @@ import androidx.compose.material.icons.rounded.LocalParking
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.TrackChanges
 import androidx.compose.material3.AlertDialog
@@ -90,6 +102,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -98,8 +111,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -110,6 +125,7 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.bluewink.android.model.DarkModePreference
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.PairedBluetoothDevice
 import com.bluewink.android.model.ParkedSpot
@@ -118,6 +134,7 @@ import com.bluewink.android.parking.BluetoothParkingHelper
 import com.bluewink.android.parking.LiveNavigationTelemetry
 import com.bluewink.android.parking.OfflineLocationCompassTracker
 import com.bluewink.android.parking.ParkingNavigationMath
+import com.bluewink.android.ui.components.OfflineStreetMapCard
 import com.bluewink.android.viewmodel.CarUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -131,8 +148,6 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.sin
-
-private enum class FinderVisualMode { COMPASS, RADAR }
 
 private val QUICK_FLOOR_OPTIONS = listOf("P1", "P2", "P3", "P4", "B1", "B2", "Roof", "Street")
 private val QUICK_TIMER_MINUTES = listOf(30, 60, 120, 180)
@@ -157,11 +172,11 @@ fun ParkingScreen(
     val telemetry by tracker.telemetry.collectAsState()
 
     var hasLocationPerm by remember { mutableStateOf(BluetoothParkingHelper.hasAnyLocationPermission(context)) }
+    var hasFineLocationPerm by remember { mutableStateOf(BluetoothParkingHelper.hasFineLocationPermission(context)) }
     var hasBluetoothPerm by remember { mutableStateOf(BluetoothParkingHelper.hasBluetoothPermission(context)) }
     var hasBackgroundLocPerm by remember { mutableStateOf(BluetoothParkingHelper.hasBackgroundLocationPermission(context)) }
     var pairedDevices by remember { mutableStateOf<List<PairedBluetoothDevice>>(emptyList()) }
 
-    var visualMode by remember { mutableStateOf(FinderVisualMode.COMPASS) }
     var showAutoParkSheet by remember { mutableStateOf(false) }
     var showNoteSheet by remember { mutableStateOf(false) }
     var showTimerSheet by remember { mutableStateOf(false) }
@@ -188,6 +203,7 @@ fun ParkingScreen(
 
     fun refreshPermissionsAndDevices() {
         hasLocationPerm = BluetoothParkingHelper.hasAnyLocationPermission(context)
+        hasFineLocationPerm = BluetoothParkingHelper.hasFineLocationPermission(context)
         hasBluetoothPerm = BluetoothParkingHelper.hasBluetoothPermission(context)
         hasBackgroundLocPerm = BluetoothParkingHelper.hasBackgroundLocationPermission(context)
         if (hasBluetoothPerm) {
@@ -337,12 +353,15 @@ fun ParkingScreen(
                 spot = activeSpot,
                 telemetry = telemetry,
                 distanceUnit = distanceUnit,
-                visualMode = visualMode,
+                darkMode = state.config.darkMode,
+                licensePlate = state.config.licensePlate,
                 nowMs = nowMs,
                 hasLocationPerm = hasLocationPerm,
-                onToggleVisualMode = { visualMode = it },
+                hasFineLocationPerm = hasFineLocationPerm,
                 onRequestLocation = { requestCorePermissions(andSaveSpot = false) },
+                onOpenAppSettings = { openAppSystemSettings(context) },
                 onOpenWalkingMaps = { openOfflineWalkingDirections(context, activeSpot) },
+                onShareSpot = { shareParkedSpot(context, activeSpot) },
                 onMarkReturned = onMarkReturned,
                 onOpenNoteSheet = { showNoteSheet = true },
                 onCapturePhoto = { launchParkingCamera() },
@@ -573,12 +592,15 @@ private fun ActiveParkedSpotSection(
     spot: ParkedSpot,
     telemetry: LiveNavigationTelemetry,
     distanceUnit: DistanceUnit,
-    visualMode: FinderVisualMode,
+    darkMode: DarkModePreference,
+    licensePlate: String,
     nowMs: Long,
     hasLocationPerm: Boolean,
-    onToggleVisualMode: (FinderVisualMode) -> Unit,
+    hasFineLocationPerm: Boolean,
     onRequestLocation: () -> Unit,
+    onOpenAppSettings: () -> Unit,
     onOpenWalkingMaps: () -> Unit,
+    onShareSpot: () -> Unit,
     onMarkReturned: () -> Unit,
     onOpenNoteSheet: () -> Unit,
     onCapturePhoto: () -> Unit,
@@ -586,6 +608,8 @@ private fun ActiveParkedSpotSection(
     onRemovePhoto: () -> Unit,
     onOpenTimerSheet: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val hasUserFix = telemetry.latitude != null && telemetry.longitude != null
     val distanceMeters = if (hasUserFix) {
         ParkingNavigationMath.distanceMeters(
@@ -614,218 +638,226 @@ private fun ActiveParkedSpotSection(
         null
     }
     val hasArrived = distanceMeters != null && distanceMeters <= ParkingNavigationMath.ARRIVAL_THRESHOLD_METERS
+    val isAligned = !hasArrived && ParkingNavigationMath.isAlignedWithCar(relativeArrowDeg, toleranceDeg = 15f)
     val floorDelta = ParkingNavigationMath.estimateFloorDelta(telemetry.altitudeMeters, spot.altitudeMeters)
 
-    // Hero Offline Compass / Radar Card
-    val heroContainer = if (hasArrived) {
-        MaterialTheme.colorScheme.tertiaryContainer
-    } else {
-        MaterialTheme.colorScheme.primaryContainer
-    }
-    val heroContent = if (hasArrived) {
-        MaterialTheme.colorScheme.onTertiaryContainer
-    } else {
-        MaterialTheme.colorScheme.onPrimaryContainer
+    // Precision haptic tick when locking onto car direction or arriving
+    var wasAligned by remember { mutableStateOf(false) }
+    var wasArrived by remember { mutableStateOf(false) }
+    LaunchedEffect(isAligned, hasArrived) {
+        if (hasArrived && !wasArrived) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        } else if (isAligned && !wasAligned) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        wasAligned = isAligned
+        wasArrived = hasArrived
     }
 
+    val alignedMint = Color(0xFF00C896)
+    val baseContainer = MaterialTheme.colorScheme.primaryContainer
+    val alignedContainer = Color(0xFF0B3D32)
+    val heroTint by animateColorAsState(
+        targetValue = if (hasArrived || isAligned) alignedContainer else baseContainer,
+        animationSpec = tween(durationMillis = 380),
+        label = "beaconHeroBg",
+    )
+    val heroContent by animateColorAsState(
+        targetValue = if (hasArrived || isAligned) Color(0xFFE6FFF7) else MaterialTheme.colorScheme.onPrimaryContainer,
+        animationSpec = tween(durationMillis = 380),
+        label = "beaconHeroFg",
+    )
+    val beaconAccent by animateColorAsState(
+        targetValue = if (hasArrived || isAligned) alignedMint else MaterialTheme.colorScheme.primary,
+        animationSpec = tween(durationMillis = 320),
+        label = "beaconAccent",
+    )
+
+    // 1. COMPACT LIVE CAR POINTER HERO (Owns Turn Guidance, Distance, ETA, Accuracy & Floor Delta)
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = heroContainer),
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
     ) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 18.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .background(
+                    Brush.radialGradient(
+                        colors = listOf(
+                            beaconAccent.copy(alpha = if (hasArrived || isAligned) 0.28f else 0.14f),
+                            heroTint,
+                        ),
+                    ),
+                ),
         ) {
-            // Top bar inside card: Offline GPS pill + Compass/Radar toggle
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.GpsFixed,
-                        contentDescription = null,
-                        modifier = Modifier.size(15.dp),
-                        tint = heroContent.copy(alpha = 0.85f),
-                    )
-                    val gpsLabel = when {
-                        !hasLocationPerm -> "Location needed"
-                        !telemetry.isGpsEnabled -> "Turn on GPS"
-                        telemetry.accuracyMeters != null ->
-                            "Offline GPS • ${ParkingNavigationMath.formatAccuracy(telemetry.accuracyMeters, distanceUnit)}"
-                        else -> "Finding GPS…"
-                    }
-                    Text(
-                        text = gpsLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = heroContent.copy(alpha = 0.85f),
-                    )
-                }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FinderModePill(
-                        label = "Arrow",
-                        icon = Icons.Rounded.Explore,
-                        selected = visualMode == FinderVisualMode.COMPASS,
-                        contentColor = heroContent,
-                        onClick = { onToggleVisualMode(FinderVisualMode.COMPASS) },
-                    )
-                    FinderModePill(
-                        label = "Radar",
-                        icon = Icons.Rounded.TrackChanges,
-                        selected = visualMode == FinderVisualMode.RADAR,
-                        contentColor = heroContent,
-                        onClick = { onToggleVisualMode(FinderVisualMode.RADAR) },
-                    )
-                }
-            }
-
-            // Center Visual: Compass Arrow or Live Breadcrumb Radar
-            if (!hasLocationPerm) {
-                Column(
-                    modifier = Modifier.padding(vertical = 24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.MyLocation,
-                        contentDescription = null,
-                        modifier = Modifier.size(48.dp),
-                        tint = heroContent,
-                    )
-                    Text(
-                        text = "Allow location to point you back to your car offline",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = heroContent,
-                        textAlign = TextAlign.Center,
-                    )
-                    Button(onClick = onRequestLocation) {
-                        Text("Allow Location")
-                    }
-                }
-            } else {
-                when (visualMode) {
-                    FinderVisualMode.COMPASS -> {
-                        OfflineCompassDial(
-                            relativeArrowDeg = relativeArrowDeg,
-                            phoneHeadingDeg = headingDeg?.toFloat(),
-                            hasArrived = hasArrived,
-                            accentColor = MaterialTheme.colorScheme.primary,
-                            contentColor = heroContent,
-                        )
-                    }
-                    FinderVisualMode.RADAR -> {
-                        OfflineBreadcrumbRadar(
-                            spot = spot,
-                            telemetry = telemetry,
-                            headingDeg = headingDeg ?: 0.0,
-                            distanceUnit = distanceUnit,
-                            accentColor = MaterialTheme.colorScheme.primary,
-                            contentColor = heroContent,
-                        )
-                    }
-                }
-
-                // Big Glanceable Distance + Walking ETA
-                if (distanceMeters != null) {
-                    Text(
-                        text = if (hasArrived) "You're here!" else ParkingNavigationMath.formatDistance(distanceMeters, distanceUnit),
-                        fontSize = 44.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = heroContent,
-                    )
-                    val directionSuffix = targetBearing?.let {
-                        " • ${ParkingNavigationMath.cardinalDirection(it)}"
-                    }.orEmpty()
-                    Text(
-                        text = if (hasArrived) {
-                            "Within ${ParkingNavigationMath.formatDistance(distanceMeters, distanceUnit)} of your car"
-                        } else {
-                            ParkingNavigationMath.formatWalkingEta(distanceMeters) + directionSuffix
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = heroContent.copy(alpha = 0.88f),
-                    )
-                } else {
-                    Text(
-                        text = "Locating you…",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = heroContent,
-                    )
-                    Text(
-                        text = "Works offline with GPS — step toward open sky if indoors",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = heroContent.copy(alpha = 0.8f),
-                        textAlign = TextAlign.Center,
-                    )
-                }
-
-                if (floorDelta != null && !hasArrived) {
+                if (hasLocationPerm && !hasFineLocationPerm) {
                     Surface(
-                        shape = RoundedCornerShape(100.dp),
-                        color = heroContent.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(12.dp),
+                        color = heroContent.copy(alpha = 0.14f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onOpenAppSettings),
                     ) {
                         Text(
-                            text = floorDelta,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
+                            text = "Approximate location is on — tap to enable Precise Location for exact pointer accuracy.",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            style = MaterialTheme.typography.labelSmall,
                             color = heroContent,
                         )
                     }
                 }
 
-                if (telemetry.needsCompassCalibration && !hasArrived) {
-                    Text(
-                        text = "Tip: Move phone in a figure-8 to calibrate compass",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = heroContent.copy(alpha = 0.75f),
-                    )
+                if (!hasLocationPerm) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 16.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.MyLocation,
+                            contentDescription = null,
+                            modifier = Modifier.size(44.dp),
+                            tint = heroContent,
+                        )
+                        Text(
+                            text = "Allow location to point you back to your car offline",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = heroContent,
+                            textAlign = TextAlign.Center,
+                        )
+                        Button(onClick = onRequestLocation) {
+                            Text("Allow Location")
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        CarPointerBeacon(
+                            relativeArrowDeg = relativeArrowDeg,
+                            phoneHeadingDeg = headingDeg?.toFloat(),
+                            isAligned = isAligned,
+                            hasArrived = hasArrived,
+                            accentColor = beaconAccent,
+                            contentColor = heroContent,
+                            dialSizeDp = 136,
+                        )
+
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            val badgeText = when {
+                                hasArrived -> "Arrived"
+                                relativeArrowDeg != null -> ParkingNavigationMath.turnGuidanceText(relativeArrowDeg)
+                                else -> "Locating…"
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(100.dp),
+                                color = if (isAligned || hasArrived) alignedMint.copy(alpha = 0.25f) else heroContent.copy(alpha = 0.14f),
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isAligned || hasArrived) Color(0xFF7CFAD5) else heroContent,
+                                    maxLines = 1,
+                                )
+                            }
+
+                            if (distanceMeters != null) {
+                                Text(
+                                    text = if (hasArrived) "Here!" else ParkingNavigationMath.formatDistance(distanceMeters, distanceUnit),
+                                    fontSize = 36.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = heroContent,
+                                )
+                                val dirPart = targetBearing?.let { " • ${ParkingNavigationMath.cardinalDirection(it)}" }.orEmpty()
+                                val accPart = telemetry.accuracyMeters?.let {
+                                    " • ${ParkingNavigationMath.formatAccuracy(it, distanceUnit)}"
+                                }.orEmpty()
+                                Text(
+                                    text = if (hasArrived) {
+                                        "Right next to your car"
+                                    } else {
+                                        ParkingNavigationMath.formatWalkingEta(distanceMeters) + dirPart + accPart
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = heroContent.copy(alpha = 0.88f),
+                                )
+                            } else {
+                                Text(
+                                    text = if (telemetry.isGpsEnabled) "Finding GPS…" else "Turn on GPS",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = heroContent,
+                                )
+                                Text(
+                                    text = "Works offline with GPS",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = heroContent.copy(alpha = 0.8f),
+                                )
+                            }
+
+                            if (floorDelta != null && !hasArrived) {
+                                Text(
+                                    text = floorDelta,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = heroContent.copy(alpha = 0.82f),
+                                )
+                            }
+                            if (telemetry.needsCompassCalibration && !hasArrived) {
+                                Text(
+                                    text = "Move phone in a figure-8 to calibrate",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = heroContent.copy(alpha = 0.72f),
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Two Clear Primary Actions right under the Compass
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
+    // 2. PURE STREET-LEVEL OFFLINE MAP ON THE SAME SCREEN (Zero Duplicate Turn Text)
+    OfflineStreetMapCard(
+        spot = spot,
+        telemetry = telemetry,
+        darkMode = darkMode,
+        isAlignedOrArrived = isAligned || hasArrived,
+        onOpenExternalMaps = onOpenWalkingMaps,
+    )
+
+    // Prominent "I'm at My Car" button only when arrived right next to the car
+    if (hasArrived) {
         Button(
-            onClick = onOpenWalkingMaps,
-            modifier = Modifier
-                .weight(1.2f)
-                .height(52.dp),
-            shape = RoundedCornerShape(100.dp),
-        ) {
-            Icon(Icons.Rounded.DirectionsWalk, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Walk in Maps", fontWeight = FontWeight.SemiBold)
-        }
-        FilledTonalButton(
             onClick = onMarkReturned,
             modifier = Modifier
-                .weight(1f)
-                .height(52.dp),
+                .fillMaxWidth()
+                .height(48.dp),
             shape = RoundedCornerShape(100.dp),
         ) {
             Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(modifier = Modifier.width(6.dp))
-            Text("I'm at Car", fontWeight = FontWeight.SemiBold)
+            Text("I'm at My Car — Clear Spot", fontWeight = FontWeight.SemiBold)
         }
     }
 
-    // Compact Spot Details + 1-Tap Progressive Chips
+    // 3. COMPACT SPOT DETAILS + QUICK-COPY LICENSE PLATE + 1-TAP CHIPS
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
@@ -835,44 +867,46 @@ private fun ActiveParkedSpotSection(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            // Parked timestamp & source
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val headerText = if (spot.floorLevel.isNotBlank()) {
+                        "Parked ${formatElapsedTime(spot.parkedAtMs, nowMs)} • ${spot.floorLevel}"
+                    } else {
+                        "Parked ${formatElapsedTime(spot.parkedAtMs, nowMs)}"
+                    }
                     Text(
-                        text = "Parked ${formatElapsedTime(spot.parkedAtMs, nowMs)}",
+                        text = headerText,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                     )
-                    val sourceLine = buildString {
-                        append(spot.source.label)
-                        if (!spot.deviceName.isNullOrBlank()) {
-                            append(" • ")
-                            append(spot.deviceName)
+                    val subLine = spot.note.ifBlank {
+                        buildString {
+                            append(spot.source.label)
+                            if (!spot.deviceName.isNullOrBlank()) {
+                                append(" • ")
+                                append(spot.deviceName)
+                            }
                         }
                     }
                     Text(
-                        text = sourceLine,
+                        text = subLine,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (spot.floorLevel.isNotBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.primary,
-                    ) {
-                        Text(
-                            text = spot.floorLevel,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                        )
-                    }
+                if (licensePlate.isNotBlank()) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    LicensePlateBadge(
+                        plate = licensePlate,
+                        compact = true,
+                        onClick = { copyTextToClipboard(context, "License Plate", licensePlate) },
+                    )
                 }
             }
 
@@ -920,15 +954,6 @@ private fun ActiveParkedSpotSection(
                 }
             }
 
-            // Note preview (only if added)
-            if (spot.note.isNotBlank()) {
-                Text(
-                    text = spot.note,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-            }
-
             // Photo thumbnail (decoded off main thread with EXIF orientation applied)
             spot.photoPath?.let { path ->
                 val thumbnail by produceState<Bitmap?>(initialValue = null, key1 = path) {
@@ -968,7 +993,7 @@ private fun ActiveParkedSpotSection(
                 }
             }
 
-            // Quick 1-tap optional detail chips
+            // Quick 1-tap chips (including subtle Clear chip since Bluetooth auto-clears automatically)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -976,30 +1001,46 @@ private fun ActiveParkedSpotSection(
                 AssistChip(
                     onClick = onOpenNoteSheet,
                     leadingIcon = {
-                        Icon(Icons.Rounded.EditNote, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.EditNote, contentDescription = null, modifier = Modifier.size(17.dp))
                     },
                     label = {
-                        Text(if (spot.floorLevel.isNotBlank() || spot.note.isNotBlank()) "Edit Level / Note" else "+ Level / Note")
+                        Text(if (spot.floorLevel.isNotBlank() || spot.note.isNotBlank()) "Edit Note" else "Note")
                     },
                 )
                 AssistChip(
                     onClick = onCapturePhoto,
                     leadingIcon = {
-                        Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.AddAPhoto, contentDescription = null, modifier = Modifier.size(17.dp))
                     },
                     label = {
-                        Text(if (spot.photoPath != null) "Retake Photo" else "+ Photo")
+                        Text(if (spot.photoPath != null) "Retake" else "Photo")
                     },
                 )
                 AssistChip(
                     onClick = onOpenTimerSheet,
                     leadingIcon = {
-                        Icon(Icons.Rounded.Timer, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Timer, contentDescription = null, modifier = Modifier.size(17.dp))
                     },
                     label = {
-                        Text(if (spot.timerEndAtMs != null) "Edit Timer" else "+ Timer")
+                        Text(if (spot.timerEndAtMs != null) "Timer" else "Timer")
                     },
                 )
+                AssistChip(
+                    onClick = onShareSpot,
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(17.dp))
+                    },
+                    label = { Text("Share") },
+                )
+                if (!hasArrived) {
+                    AssistChip(
+                        onClick = onMarkReturned,
+                        leadingIcon = {
+                            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(17.dp))
+                        },
+                        label = { Text("Clear") },
+                    )
+                }
             }
         }
     }
@@ -1037,92 +1078,160 @@ private fun FinderModePill(
 }
 
 @Composable
-private fun OfflineCompassDial(
+private fun CarPointerBeacon(
     relativeArrowDeg: Float?,
     phoneHeadingDeg: Float?,
+    isAligned: Boolean,
     hasArrived: Boolean,
     accentColor: Color,
     contentColor: Color,
+    dialSizeDp: Int = 136,
 ) {
+    // Continuous unwrapped rotation so spring never snaps awkwardly across +-180 degrees
+    var continuousTargetDeg by remember { mutableStateOf(0f) }
+    LaunchedEffect(relativeArrowDeg) {
+        if (relativeArrowDeg != null) {
+            val delta = ParkingNavigationMath.relativeBearingDegrees(
+                targetBearingDeg = relativeArrowDeg.toDouble(),
+                deviceHeadingDeg = continuousTargetDeg.toDouble(),
+            )
+            continuousTargetDeg += delta
+        }
+    }
+    val smoothArrowDeg by animateFloatAsState(
+        targetValue = continuousTargetDeg,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioNoBouncy,
+            stiffness = Spring.StiffnessMediumLow,
+        ),
+        label = "pointerAngle",
+    )
+
+    // Soft sonar pulse rings
+    val infiniteTransition = rememberInfiniteTransition(label = "beaconSonar")
+    val pulseProgress by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (isAligned || hasArrived) 1_600 else 2_400, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "sonarRing",
+    )
+
     Box(
-        modifier = Modifier.size(188.dp),
+        modifier = Modifier.size(dialSizeDp.dp),
         contentAlignment = Alignment.Center,
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val center = Offset(size.width / 2f, size.height / 2f)
-            val radius = size.minDimension / 2f - 8.dp.toPx()
+            val outerRadius = size.minDimension / 2f - 10.dp.toPx()
 
-            // Outer ring
+            // Expanding sonar pulse halo
+            val sonarRadius = outerRadius * (0.38f + 0.62f * pulseProgress)
+            val sonarAlpha = (1f - pulseProgress) * if (isAligned || hasArrived) 0.45f else 0.22f
             drawCircle(
-                color = contentColor.copy(alpha = 0.18f),
-                radius = radius,
+                color = accentColor.copy(alpha = sonarAlpha),
+                radius = sonarRadius,
+                center = center,
+                style = Stroke(width = 2.5.dp.toPx()),
+            )
+
+            // Outer compass halo ring
+            drawCircle(
+                color = if (isAligned || hasArrived) accentColor.copy(alpha = 0.5f) else contentColor.copy(alpha = 0.2f),
+                radius = outerRadius,
                 center = center,
                 style = Stroke(width = 3.dp.toPx()),
             )
-            // Inner subtle ring
+
+            // Subtle inner medallion halo
             drawCircle(
-                color = contentColor.copy(alpha = 0.08f),
-                radius = radius * 0.72f,
+                color = accentColor.copy(alpha = if (isAligned || hasArrived) 0.22f else 0.1f),
+                radius = outerRadius * 0.54f,
                 center = center,
             )
 
-            // Rotating compass ticks (showing north tick prominently)
+            // Subtle rotating compass ticks (red North indicator)
             val dialRotation = -(phoneHeadingDeg ?: 0f)
             rotate(degrees = dialRotation, pivot = center) {
                 for (i in 0 until 24) {
                     val angleRad = Math.toRadians((i * 15).toDouble() - 90.0)
                     val isCardinal = i % 6 == 0
-                    val tickLength = if (isCardinal) 12.dp.toPx() else 6.dp.toPx()
+                    val tickLen = if (isCardinal) 10.dp.toPx() else 5.dp.toPx()
                     val start = Offset(
-                        x = center.x + ((radius - tickLength) * cos(angleRad)).toFloat(),
-                        y = center.y + ((radius - tickLength) * sin(angleRad)).toFloat(),
+                        x = center.x + ((outerRadius - tickLen) * cos(angleRad)).toFloat(),
+                        y = center.y + ((outerRadius - tickLen) * sin(angleRad)).toFloat(),
                     )
                     val end = Offset(
-                        x = center.x + (radius * cos(angleRad)).toFloat(),
-                        y = center.y + (radius * sin(angleRad)).toFloat(),
+                        x = center.x + (outerRadius * cos(angleRad)).toFloat(),
+                        y = center.y + (outerRadius * sin(angleRad)).toFloat(),
                     )
                     val tickColor = when {
-                        i == 0 -> Color(0xFFE53935) // True North marker
+                        i == 0 -> Color(0xFFFF5252)
                         isCardinal -> contentColor.copy(alpha = 0.55f)
-                        else -> contentColor.copy(alpha = 0.22f)
+                        else -> contentColor.copy(alpha = 0.2f)
                     }
                     drawLine(
                         color = tickColor,
                         start = start,
                         end = end,
-                        strokeWidth = if (i == 0) 3.5.dp.toPx() else if (isCardinal) 2.5.dp.toPx() else 1.5.dp.toPx(),
+                        strokeWidth = if (i == 0) 3.dp.toPx() else if (isCardinal) 2.dp.toPx() else 1.2.dp.toPx(),
                         cap = StrokeCap.Round,
                     )
                 }
             }
 
+            // Glowing directional pointer orbiting the center car medallion
             if (!hasArrived) {
-                val arrowRotation = relativeArrowDeg ?: 0f
-                rotate(degrees = arrowRotation, pivot = center) {
-                    val arrowHeight = radius * 0.62f
-                    val arrowWidth = radius * 0.42f
-                    val path = Path().apply {
-                        moveTo(center.x, center.y - arrowHeight)
-                        lineTo(center.x + arrowWidth * 0.62f, center.y + arrowHeight * 0.58f)
-                        lineTo(center.x, center.y + arrowHeight * 0.24f)
-                        lineTo(center.x - arrowWidth * 0.62f, center.y + arrowHeight * 0.58f)
+                rotate(degrees = smoothArrowDeg, pivot = center) {
+                    // Soft directional spotlight cone
+                    val conePath = Path().apply {
+                        moveTo(center.x, center.y)
+                        lineTo(center.x - outerRadius * 0.32f, center.y - outerRadius * 0.88f)
+                        lineTo(center.x + outerRadius * 0.32f, center.y - outerRadius * 0.88f)
                         close()
                     }
                     drawPath(
-                        path = path,
+                        path = conePath,
+                        color = accentColor.copy(alpha = if (isAligned) 0.22f else 0.12f),
+                    )
+
+                    // Crisp floating directional chevron pointing at the car
+                    val tipY = center.y - outerRadius * 0.90f
+                    val baseY = center.y - outerRadius * 0.50f
+                    val wingX = outerRadius * 0.25f
+                    val pointerPath = Path().apply {
+                        moveTo(center.x, tipY)
+                        lineTo(center.x + wingX, baseY)
+                        lineTo(center.x, baseY - outerRadius * 0.11f)
+                        lineTo(center.x - wingX, baseY)
+                        close()
+                    }
+                    drawPath(
+                        path = pointerPath,
                         color = if (relativeArrowDeg != null) accentColor else contentColor.copy(alpha = 0.4f),
                     )
                 }
             }
         }
 
-        if (hasArrived) {
-            Icon(
-                imageVector = Icons.Rounded.DirectionsCar,
-                contentDescription = "Car arrived",
-                modifier = Modifier.size(64.dp),
-                tint = contentColor,
-            )
+        // Center Car Medallion (glows Emerald Mint when aligned or arrived)
+        val medallionDp = (dialSizeDp * if (hasArrived) 0.42f else 0.35f).dp
+        val iconDp = (dialSizeDp * if (hasArrived) 0.22f else 0.18f).dp
+        Surface(
+            shape = CircleShape,
+            color = if (hasArrived || isAligned) accentColor else contentColor.copy(alpha = 0.14f),
+            modifier = Modifier.size(medallionDp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.DirectionsCar,
+                    contentDescription = "Your car beacon",
+                    modifier = Modifier.size(iconDp),
+                    tint = if (hasArrived || isAligned) Color(0xFF002117) else contentColor,
+                )
+            }
         }
     }
 }
@@ -1691,6 +1800,8 @@ private fun SpotDetailsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -1744,6 +1855,8 @@ private fun ParkingTimerBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
@@ -1840,6 +1953,22 @@ private fun openOfflineWalkingDirections(context: Context, spot: ParkedSpot) {
     }
 }
 
+private fun shareParkedSpot(context: Context, spot: ParkedSpot) {
+    val mapsLink = "https://maps.google.com/?q=${spot.latitude},${spot.longitude}"
+    val details = buildString {
+        append("My parked car")
+        if (!spot.deviceName.isNullOrBlank()) append(" (${spot.deviceName})")
+        if (spot.floorLevel.isNotBlank()) append(" • Level ${spot.floorLevel}")
+        if (spot.note.isNotBlank()) append("\nNote: ${spot.note}")
+        append("\nLocation: $mapsLink")
+    }
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, details)
+    }
+    runCatching { context.startActivity(Intent.createChooser(intent, "Share Parked Spot")) }
+}
+
 private fun openAppSystemSettings(context: Context) {
     val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
         data = Uri.fromParts("package", context.packageName, null)
@@ -1874,10 +2003,22 @@ private fun applyExifOrientation(bitmap: Bitmap, path: String): Bitmap {
         ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
         ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
         ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.postRotate(90f)
+            matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.postRotate(270f)
+            matrix.postScale(-1f, 1f)
+        }
         else -> return bitmap
     }
     return runCatching {
-        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        if (rotated !== bitmap) {
+            bitmap.recycle()
+        }
+        rotated
     }.getOrDefault(bitmap)
 }
 

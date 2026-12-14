@@ -19,6 +19,7 @@ import com.bluewink.android.parking.ParkingNotificationHelper
 object WatchdogNotificationHelper {
     const val TAB_STATUS = "status"
     const val TAB_DRIVE = "drive"
+    const val TAB_DRIVE_HEALTH = "drive_health"
 
     private const val CHANNEL_WATCHDOG_ID = "bluewink_watchdogs"
     private const val NOTIFICATION_ID_LOCK = 4201
@@ -73,7 +74,7 @@ object WatchdogNotificationHelper {
             id = NOTIFICATION_ID_12V,
             title = "$carName 12V Battery Alert",
             body = message,
-            targetTab = TAB_DRIVE,
+            targetTab = TAB_DRIVE_HEALTH,
             requestCode = 2003,
         )
     }

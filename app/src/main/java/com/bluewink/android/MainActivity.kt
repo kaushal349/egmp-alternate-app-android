@@ -6,8 +6,23 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.LocalParking
@@ -17,20 +32,27 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -102,6 +124,7 @@ fun BluewinkApp(
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: NavTab.STATUS.route
     val currentTab = NavTab.entries.firstOrNull { it.route == currentRoute } ?: NavTab.STATUS
+    var requestedDriveSection by remember { mutableIntStateOf(0) }
 
     fun navigateTo(tab: NavTab) {
         navController.navigate(tab.route) {
@@ -122,6 +145,13 @@ fun BluewinkApp(
             }
             WatchdogNotificationHelper.TAB_DRIVE -> {
                 viewModel.reloadParkingFromStorage()
+                requestedDriveSection = 0
+                navigateTo(NavTab.DRIVE)
+                onTabRequestHandled()
+            }
+            WatchdogNotificationHelper.TAB_DRIVE_HEALTH -> {
+                viewModel.reloadParkingFromStorage()
+                requestedDriveSection = 2
                 navigateTo(NavTab.DRIVE)
                 onTabRequestHandled()
             }
@@ -183,16 +213,11 @@ fun BluewinkApp(
             )
         },
         bottomBar = {
-            NavigationBar {
-                NavTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = currentRoute == tab.route,
-                        onClick = { navigateTo(tab) },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) },
-                    )
-                }
-            }
+            FloatingPillBottomBar(
+                currentRoute = currentRoute,
+                hasActiveParkedSpot = state.activeParkedSpot != null,
+                onSelectTab = { navigateTo(it) },
+            )
         },
     ) { innerPadding ->
         NavHost(
@@ -206,6 +231,7 @@ fun BluewinkApp(
                     onRefresh = { viewModel.refreshStatus(forceWake = false) },
                     onWakeVehicle = { viewModel.refreshStatus(forceWake = true, includeLocation = true) },
                     onOpenSettings = { navigateTo(NavTab.SETTINGS) },
+                    onOpenParking = { navigateTo(NavTab.PARKING) },
                     onTryDemo = { viewModel.startDemoMode() },
                 )
             }
@@ -227,6 +253,8 @@ fun BluewinkApp(
             composable(NavTab.DRIVE.route) {
                 DriveScreen(
                     state = state,
+                    requestedSectionIndex = requestedDriveSection,
+                    onSectionRequestHandled = { requestedDriveSection = 0 },
                     onUpdateWatchdogSettings = { viewModel.updateWatchdogSettings(it) },
                     onMarkMaintenanceDone = { id, odo -> viewModel.markMaintenanceCompleted(id, odo) },
                     onAddManualTrip = { dist, startSoc, endSoc -> viewModel.addManualTrip(dist, startSoc, endSoc) },
@@ -259,10 +287,100 @@ fun BluewinkApp(
                     onSwitchVehicle = { viewModel.switchVehicle() },
                     onUpdatePreferences = { t, d -> viewModel.updatePreferences(t, d) },
                     onUpdateTheme = { theme, mode -> viewModel.updateTheme(theme, mode) },
+                    onUpdateLicensePlate = { viewModel.updateLicensePlate(it) },
+                    onExportBackup = { pass -> viewModel.buildEncryptedBackup(pass) },
+                    onRestoreBackup = { raw, pass -> viewModel.restoreFromEncryptedBackup(raw, pass) },
                     onResetAll = { viewModel.disconnectAndReset() },
                 )
             }
         }
     }
+    }
+}
+
+@Composable
+private fun FloatingPillBottomBar(
+    currentRoute: String,
+    hasActiveParkedSpot: Boolean,
+    onSelectTab: (NavTab) -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(100.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.94f),
+            tonalElevation = 8.dp,
+            shadowElevation = 10.dp,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                NavTab.entries.forEach { tab ->
+                    val selected = currentRoute == tab.route
+                    val showParkedDot = tab == NavTab.PARKING && hasActiveParkedSpot && !selected
+                    Surface(
+                        modifier = Modifier
+                            .animateContentSize()
+                            .clip(RoundedCornerShape(100.dp))
+                            .clickable { onSelectTab(tab) },
+                        shape = RoundedCornerShape(100.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(
+                                horizontal = if (selected) 14.dp else 10.dp,
+                                vertical = 9.dp,
+                            ),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Box {
+                                Icon(
+                                    imageVector = tab.icon,
+                                    contentDescription = tab.label,
+                                    modifier = Modifier.size(21.dp),
+                                    tint = if (selected) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                                if (showParkedDot) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .offset(x = 3.dp, y = (-2).dp)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF00C896)),
+                                    )
+                                }
+                            }
+                            if (selected) {
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = tab.label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

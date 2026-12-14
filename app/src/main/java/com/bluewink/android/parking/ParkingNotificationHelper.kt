@@ -56,12 +56,22 @@ object ParkingNotificationHelper {
 
         val label = spot.deviceName?.takeIf { it.isNotBlank() } ?: "your car"
         val accuracyNote = spot.accuracyMeters?.let { " (±${it.toInt()} m)" }.orEmpty()
+        val quickTimerIntent = Intent(context, ParkingQuickActionReceiver::class.java).apply {
+            action = ParkingQuickActionReceiver.ACTION_SET_ONE_HOUR_TIMER
+        }
+        val quickTimerPi = PendingIntent.getBroadcast(
+            context,
+            1009,
+            quickTimerIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         val notification = NotificationCompat.Builder(context, CHANNEL_PARKING_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Parked $label")
             .setContentText("Spot saved offline$accuracyNote • Tap to add level or photo")
             .setAutoCancel(true)
             .setContentIntent(createOpenParkingPendingIntent(context, requestCode = 1001))
+            .addAction(0, "+1h Timer", quickTimerPi)
             .build()
 
         runCatching {

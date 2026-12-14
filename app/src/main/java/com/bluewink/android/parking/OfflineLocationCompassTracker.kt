@@ -207,34 +207,46 @@ class OfflineLocationCompassTracker(context: Context) {
     }
 
     /**
-     * Prevents gimbal lock when the user holds the phone upright while walking by remapping the
-     * Z-axis forward whenever the device pitch exceeds ~55 degrees.
+     * Prevents gimbal lock when the user holds the phone upright (pitched up or down) while walking.
      */
     private fun extractStableAzimuthDegrees(matrix: FloatArray): Float {
         SensorManager.getOrientation(matrix, orientationAngles)
         val pitchDeg = Math.toDegrees(orientationAngles[1].toDouble())
-        return if (abs(pitchDeg) > 55.0) {
-            SensorManager.remapCoordinateSystem(
-                matrix,
-                SensorManager.AXIS_X,
-                SensorManager.AXIS_Z,
-                remappedRotationMatrix,
-            )
-            SensorManager.getOrientation(remappedRotationMatrix, orientationAngles)
-            Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
-        } else {
-            Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
+        return when {
+            pitchDeg < -55.0 -> {
+                SensorManager.remapCoordinateSystem(
+                    matrix,
+                    SensorManager.AXIS_X,
+                    SensorManager.AXIS_Z,
+                    remappedRotationMatrix,
+                )
+                SensorManager.getOrientation(remappedRotationMatrix, orientationAngles)
+                Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
+            }
+            pitchDeg > 55.0 -> {
+                SensorManager.remapCoordinateSystem(
+                    matrix,
+                    SensorManager.AXIS_X,
+                    SensorManager.AXIS_MINUS_Z,
+                    remappedRotationMatrix,
+                )
+                SensorManager.getOrientation(remappedRotationMatrix, orientationAngles)
+                Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
+            }
+            else -> Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
         }
     }
 
     private fun handleNewLocation(location: Location) {
         val previous = lastLocation
         if (previous != null) {
+            // Reject stale cached network fixes that are older than our latest GPS fix
+            if (location.time + 2_000L < previous.time) return
             val prevAgeMs = location.time - previous.time
             val isMuchWorse = location.hasAccuracy() && previous.hasAccuracy() &&
                 location.accuracy > previous.accuracy * 2.5f &&
                 location.accuracy > 35f &&
-                prevAgeMs in 0..15_000L
+                prevAgeMs <= 15_000L
             if (isMuchWorse) return
         }
 

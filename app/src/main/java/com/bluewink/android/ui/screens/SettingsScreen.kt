@@ -1,6 +1,9 @@
 package com.bluewink.android.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,11 +23,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -39,6 +45,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,11 +57,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.bluewink.android.model.AppConfig
 import com.bluewink.android.model.AppTheme
 import com.bluewink.android.model.AuthConfig
@@ -76,12 +86,17 @@ fun SettingsScreen(
     onSwitchVehicle: () -> Unit,
     onUpdatePreferences: (TempUnit, DistanceUnit) -> Unit,
     onUpdateTheme: (AppTheme, DarkModePreference) -> Unit,
+    onUpdateLicensePlate: (String) -> Unit = {},
+    onExportBackup: (String) -> Result<String> = { Result.failure(IllegalStateException()) },
+    onRestoreBackup: (String, String) -> Result<Unit> = { _, _ -> Result.failure(IllegalStateException()) },
     onResetAll: () -> Unit,
 ) {
+    val context = LocalContext.current
     var username by remember { mutableStateOf(state.config.auth.username) }
     var password by remember { mutableStateOf(state.config.auth.password) }
     var pin by remember { mutableStateOf(state.config.auth.pin) }
     var vin by remember { mutableStateOf(state.config.vin.orEmpty()) }
+    var licensePlate by remember { mutableStateOf(state.config.licensePlate) }
     var tempUnit by remember { mutableStateOf(state.config.tempUnit) }
     var distanceUnit by remember { mutableStateOf(state.config.distanceUnit) }
     var appTheme by remember { mutableStateOf(state.config.theme) }
@@ -91,12 +106,55 @@ fun SettingsScreen(
     var showPin by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
+    var backupMode by remember { mutableStateOf<String?>(null) } // "export" or "restore"
+    var backupPassphrase by remember { mutableStateOf("") }
+    var pendingRestoreContent by remember { mutableStateOf<String?>(null) }
+    var backupFeedback by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(state.config.auth, state.config.vin) {
+    val createBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        val pass = backupPassphrase
+        backupPassphrase = ""
+        if (uri == null) return@rememberLauncherForActivityResult
+        val encrypted = onExportBackup(pass)
+        encrypted.onSuccess { payload ->
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                }
+            }.onSuccess {
+                backupFeedback = "Encrypted login backup saved!"
+            }.onFailure {
+                backupFeedback = "Could not write backup file."
+            }
+        }.onFailure {
+            backupFeedback = it.message ?: "Backup failed."
+        }
+    }
+
+    val openBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val raw = runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        }.getOrNull()
+        if (raw.isNullOrBlank()) {
+            backupFeedback = "Could not read selected backup file."
+            return@rememberLauncherForActivityResult
+        }
+        pendingRestoreContent = raw
+        backupPassphrase = ""
+        backupMode = "restore"
+    }
+
+    LaunchedEffect(state.config.auth, state.config.vin, state.config.licensePlate) {
         username = state.config.auth.username
         password = state.config.auth.password
         pin = state.config.auth.pin
         vin = state.config.vin.orEmpty()
+        licensePlate = state.config.licensePlate
     }
 
     LaunchedEffect(state.config.tempUnit, state.config.distanceUnit, state.config.theme, state.config.darkMode) {
@@ -113,35 +171,84 @@ fun SettingsScreen(
             .padding(horizontal = 20.dp, vertical = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Connected car banner
+        // Connected car banner with License Plate + full copyable 17-digit VIN
         if (state.isConnected && state.car != null) {
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(20.dp),
+                shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
             ) {
-                Row(
-                    modifier = Modifier.padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DirectionsCar,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                    Column {
-                        Text(
-                            text = state.car.nickName.ifBlank { state.car.modelName },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                        Text(
-                            text = "${state.car.modelYear} ${state.car.modelName} — ${state.car.vin}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
-                        )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.DirectionsCar,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            Column {
+                                Text(
+                                    text = state.car.nickName.ifBlank { state.car.modelName },
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Text(
+                                    text = "${state.car.modelYear} ${state.car.modelName}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                )
+                            }
+                        }
+                        if (state.config.licensePlate.isNotBlank()) {
+                            LicensePlateBadge(
+                                plate = state.config.licensePlate,
+                                compact = true,
+                                onClick = { copyTextToClipboard(context, "License Plate", state.config.licensePlate) },
+                            )
+                        }
+                    }
+
+                    if (state.car.vin.isNotBlank()) {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { copyTextToClipboard(context, "VIN", state.car.vin) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.1f),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = state.car.vin,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    letterSpacing = 0.8.sp,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy VIN",
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -242,6 +349,19 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                OutlinedTextField(
+                    value = licensePlate,
+                    onValueChange = {
+                        val cleaned = it.uppercase().take(12)
+                        licensePlate = cleaned
+                        onUpdateLicensePlate(cleaned)
+                    },
+                    label = { Text("License Plate (saved locally)") },
+                    supportingText = { Text("Shown on Status & Parking for quick copy at meters/kiosks") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
                 val displayError = validationError ?: state.error
                 if (displayError != null) {
                     Card(
@@ -279,6 +399,7 @@ fun SettingsScreen(
                                 tempUnit = tempUnit,
                                 distanceUnit = distanceUnit,
                                 vin = vin.trim().ifBlank { null },
+                                licensePlate = licensePlate.trim().uppercase(),
                                 isDemo = false,
                                 theme = appTheme,
                                 darkMode = darkMode,
@@ -304,6 +425,58 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("Try Demo Mode (No Account Needed)")
+                    }
+                }
+            }
+        }
+
+        // Saved Login & Encrypted Backup Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+        ) {
+            Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("SAVED LOGIN & BACKUP", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Text(
+                    text = "Your credentials stay encrypted locally across app updates. Save an AES-256 encrypted backup file to restore in 1 tap on any reinstall or new phone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                backupFeedback?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            backupPassphrase = ""
+                            backupFeedback = null
+                            backupMode = "export"
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Backup")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            backupFeedback = null
+                            openBackupLauncher.launch(arrayOf("*/*"))
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Restore")
                     }
                 }
             }
@@ -426,6 +599,71 @@ fun SettingsScreen(
         }
 
         Spacer(modifier = Modifier.height(12.dp))
+    }
+
+    if (backupMode != null) {
+        val isExport = backupMode == "export"
+        AlertDialog(
+            onDismissRequest = {
+                backupMode = null
+                backupPassphrase = ""
+                pendingRestoreContent = null
+            },
+            title = { Text(if (isExport) "Encrypt Login Backup" else "Restore Login Backup") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (isExport) {
+                            "Choose a passphrase (4+ chars) to encrypt your MyHyundai login, plate, themes, and watchdog settings."
+                        } else {
+                            "Enter the passphrase you used when exporting this backup."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OutlinedTextField(
+                        value = backupPassphrase,
+                        onValueChange = { backupPassphrase = it },
+                        label = { Text("Passphrase") },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = backupPassphrase.length >= 4,
+                    onClick = {
+                        if (isExport) {
+                            backupMode = null
+                            createBackupLauncher.launch("bluewink-backup.bwbackup")
+                        } else {
+                            val raw = pendingRestoreContent.orEmpty()
+                            val pass = backupPassphrase
+                            backupMode = null
+                            backupPassphrase = ""
+                            pendingRestoreContent = null
+                            onRestoreBackup(raw, pass)
+                                .onSuccess { backupFeedback = "Credentials & settings restored!" }
+                                .onFailure { backupFeedback = "Wrong passphrase or invalid backup file." }
+                        }
+                    },
+                ) {
+                    Text(if (isExport) "Save File" else "Restore")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        backupMode = null
+                        backupPassphrase = ""
+                        pendingRestoreContent = null
+                    },
+                ) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     if (confirmReset) {

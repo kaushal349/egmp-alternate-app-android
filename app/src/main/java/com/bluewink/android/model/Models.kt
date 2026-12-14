@@ -36,6 +36,10 @@ enum class AppTheme(val label: String) {
     EMERALD("Cyber Emerald"),
     MIDNIGHT_OLED("Midnight OLED"),
     SUNSET("Sunset Copper"),
+    IONIQ_N("IONIQ N Track"),
+    SHOOTING_STAR("Shooting Star"),
+    DIGITAL_TEAL("Digital Teal"),
+    AMETHYST("Royal Amethyst"),
 }
 
 @Serializable
@@ -74,6 +78,7 @@ data class AppConfig(
     val tempUnit: TempUnit = TempUnit.F,
     val distanceUnit: DistanceUnit = DistanceUnit.MI,
     val vin: String? = null,
+    val licensePlate: String = "",
     val isDemo: Boolean = false,
     val theme: AppTheme = AppTheme.OCEAN,
     val darkMode: DarkModePreference = DarkModePreference.SYSTEM,

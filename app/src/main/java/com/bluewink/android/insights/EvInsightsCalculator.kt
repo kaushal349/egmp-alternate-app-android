@@ -60,6 +60,8 @@ object EvInsightsCalculator {
 
     fun evaluatePostParkAlerts(status: BluelinkStatus, settings: WatchdogSettings): List<String> {
         if (!settings.lockWatchdogEnabled) return emptyList()
+        // Never fire "unlocked" alerts if the vehicle is ON (driving or Utility Mode)
+        if (status.engineOn) return emptyList()
         return buildList {
             if (!status.locked) add("Doors are still unlocked")
             if (status.anyDoorOpen) add("A door was left open")

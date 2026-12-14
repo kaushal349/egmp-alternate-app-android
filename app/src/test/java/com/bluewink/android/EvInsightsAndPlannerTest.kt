@@ -7,11 +7,16 @@ import com.bluewink.android.insights.EvJourneyPlanner
 import com.bluewink.android.insights.MaintenanceUrgency
 import com.bluewink.android.insights.TwelveVoltHealthStatus
 import com.bluewink.android.insights.WeatherCondition
+import com.bluewink.android.model.AppConfig
+import com.bluewink.android.model.AppTheme
+import com.bluewink.android.model.AuthConfig
 import com.bluewink.android.model.BluelinkStatus
 import com.bluewink.android.model.ChargeAlertState
 import com.bluewink.android.model.MaintenanceItem
 import com.bluewink.android.model.TwelveVoltSample
 import com.bluewink.android.model.WatchdogSettings
+import com.bluewink.android.security.BluewinkBackupPayload
+import com.bluewink.android.security.CredentialBackupCrypto
 import com.bluewink.android.storage.BluewinkStorage
 import com.bluewink.android.storage.InMemoryKeyValueStore
 import org.junit.Assert.assertEquals
@@ -128,6 +133,14 @@ class EvInsightsAndPlannerTest {
             EvInsightsCalculator.evaluatePostParkAlerts(
                 baseStatus(locked = false),
                 settings.copy(lockWatchdogEnabled = false),
+            ).isEmpty(),
+        )
+
+        // Car engine/power ON (driving or Utility Mode) never triggers false unlocked alert
+        assertTrue(
+            EvInsightsCalculator.evaluatePostParkAlerts(
+                baseStatus(locked = false).copy(engineOn = true),
+                settings,
             ).isEmpty(),
         )
     }
@@ -303,5 +316,28 @@ class EvInsightsAndPlannerTest {
         val ws = WatchdogSettings(chargeTargetPercent = 90, twelveVoltLowThreshold = 72)
         storage.saveWatchdogSettings(ws)
         assertEquals(ws, storage.loadWatchdogSettings())
+    }
+
+    @Test
+    fun encryptsAndDecryptsCredentialBackupWithPassphrase() {
+        val payload = BluewinkBackupPayload(
+            config = AppConfig(
+                auth = AuthConfig(username = "driver@example.com", password = "secret", pin = "1234"),
+                licensePlate = "ABC1234",
+                theme = AppTheme.DIGITAL_TEAL,
+            ),
+        )
+        val encrypted = CredentialBackupCrypto.encrypt(payload, "my-pass-2026")
+        assertFalse(encrypted.contains("driver@example.com"))
+        assertFalse(encrypted.contains("secret"))
+
+        val decrypted = CredentialBackupCrypto.decrypt(encrypted, "my-pass-2026")
+        assertEquals("driver@example.com", decrypted.config.auth.username)
+        assertEquals("1234", decrypted.config.auth.pin)
+        assertEquals("ABC1234", decrypted.config.licensePlate)
+        assertEquals(AppTheme.DIGITAL_TEAL, decrypted.config.theme)
+
+        val wrongPass = runCatching { CredentialBackupCrypto.decrypt(encrypted, "wrong-pass") }
+        assertTrue(wrongPass.isFailure)
     }
 }

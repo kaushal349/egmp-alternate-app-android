@@ -32,11 +32,13 @@ import com.bluewink.android.parking.BluetoothParkingReceiver
 import com.bluewink.android.parking.ParkingEventBus
 import com.bluewink.android.parking.ParkingNotificationHelper
 import com.bluewink.android.parking.ParkingTimerScheduler
-import com.bluewink.android.storage.AndroidEncryptedStore
+import com.bluewink.android.security.BluewinkBackupPayload
+import com.bluewink.android.security.CredentialBackupCrypto
 import com.bluewink.android.storage.BluewinkStorage
 import com.bluewink.android.utils.ErrorMessages
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -76,6 +78,8 @@ data class CommandFeedback(
 class CarViewModel(application: Application) : AndroidViewModel(application) {
     private val storage = BluewinkStorage.getInstance(application)
     private var client: BluelinkClient? = null
+    private var connectJob: Job? = null
+    private var refreshJob: Job? = null
 
     private val _uiState = MutableStateFlow(CarUiState())
     val uiState: StateFlow<CarUiState> = _uiState.asStateFlow()
@@ -114,7 +118,9 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun connect(config: AppConfig, forceFreshLogin: Boolean = true) {
-        viewModelScope.launch {
+        connectJob?.cancel()
+        refreshJob?.cancel()
+        connectJob = viewModelScope.launch {
             storage.saveConfig(config)
             val syncedClimate = resolveClimateSettings(_uiState.value.climateSettings, config.tempUnit)
             _uiState.update {
@@ -218,7 +224,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshStatus(forceWake: Boolean = false, includeLocation: Boolean = false) {
         val activeClient = client ?: return
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isRefreshing = !forceWake,
@@ -280,6 +287,46 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(config = updatedConfig) }
     }
 
+    fun updateLicensePlate(plate: String) {
+        val cleaned = plate.trim().uppercase()
+        val updatedConfig = _uiState.value.config.copy(licensePlate = cleaned)
+        storage.saveConfig(updatedConfig)
+        client?.updateConfig(updatedConfig)
+        _uiState.update { it.copy(config = updatedConfig) }
+    }
+
+    fun buildEncryptedBackup(passphrase: String): Result<String> = runCatching {
+        val current = _uiState.value
+        val payload = BluewinkBackupPayload(
+            config = current.config,
+            parkingSettings = current.parkingSettings,
+            watchdogSettings = current.watchdogSettings,
+            maintenanceItems = current.maintenanceItems,
+        )
+        CredentialBackupCrypto.encrypt(payload, passphrase)
+    }
+
+    fun restoreFromEncryptedBackup(encoded: String, passphrase: String): Result<Unit> = runCatching {
+        val restored = CredentialBackupCrypto.decrypt(encoded, passphrase)
+        storage.saveConfig(restored.config)
+        storage.saveParkingSettings(restored.parkingSettings)
+        storage.saveWatchdogSettings(restored.watchdogSettings)
+        if (restored.maintenanceItems.isNotEmpty()) {
+            storage.saveMaintenanceItems(restored.maintenanceItems)
+        }
+        _uiState.update {
+            it.copy(
+                config = restored.config,
+                parkingSettings = restored.parkingSettings,
+                watchdogSettings = restored.watchdogSettings,
+                maintenanceItems = restored.maintenanceItems.ifEmpty { it.maintenanceItems },
+            )
+        }
+        if (restored.config.isDemo || restored.config.auth.username.isNotBlank() || restored.config.auth.refreshToken.isNotBlank()) {
+            connect(restored.config, forceFreshLogin = true)
+        }
+    }
+
     fun updateClimateSettings(settings: ClimateSettings) {
         storage.saveClimateSettings(settings)
         _uiState.update { it.copy(climateSettings = settings) }
@@ -300,6 +347,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnectAndReset() {
+        connectJob?.cancel()
+        refreshJob?.cancel()
         val app = getApplication<Application>()
         ParkingTimerScheduler.cancel(app)
         ParkingNotificationHelper.cancelParkedNotification(app)
@@ -317,8 +366,19 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun reloadParkingFromStorage() {
-        _uiState.update {
-            it.copy(
+        val cachedStatus = storage.loadSession()?.status
+        _uiState.update { current ->
+            val fresherStatus = if (
+                cachedStatus != null &&
+                !current.isDemo &&
+                (current.status == null || cachedStatus.lastStatusCheckMs > current.status.lastStatusCheckMs)
+            ) {
+                cachedStatus
+            } else {
+                current.status
+            }
+            current.copy(
+                status = fresherStatus,
                 activeParkedSpot = storage.loadActiveParkedSpot(),
                 parkingHistory = storage.loadParkingHistory(),
                 parkingSettings = storage.loadParkingSettings(),
@@ -479,15 +539,17 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
             historyWithoutTarget
         }
         ParkingTimerScheduler.cancel(app)
-        val restoredEnd = spot.timerEndAtMs
-        if (restoredEnd != null && restoredEnd > System.currentTimeMillis()) {
+        val now = System.currentTimeMillis()
+        val restoredEnd = spot.timerEndAtMs?.takeIf { it > now }
+        val cleanSpot = spot.copy(timerEndAtMs = restoredEnd)
+        if (restoredEnd != null) {
             ParkingTimerScheduler.schedule(app, restoredEnd)
         }
         storage.saveParkingHistory(updatedHistory)
-        storage.saveActiveParkedSpot(spot)
+        storage.saveActiveParkedSpot(cleanSpot)
         _uiState.update {
             it.copy(
-                activeParkedSpot = spot,
+                activeParkedSpot = cleanSpot,
                 parkingHistory = updatedHistory,
                 parkingMessage = "Navigating to saved spot",
             )
@@ -512,13 +574,18 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateWatchdogSettings(settings: WatchdogSettings) {
+        val prevSettings = _uiState.value.watchdogSettings
         storage.saveWatchdogSettings(settings)
         _uiState.update { it.copy(watchdogSettings = settings) }
         val app = getApplication<Application>()
+        if (settings.chargeTargetPercent > prevSettings.chargeTargetPercent) {
+            val prevCharge = storage.loadChargeAlertState()
+            storage.saveChargeAlertState(prevCharge.copy(targetAlertSentForSession = false))
+        }
         if (!settings.chargeTargetAlertEnabled && !settings.chargeFaultAlertEnabled) {
             WatchdogScheduler.cancelChargingMonitor(app)
         } else if (_uiState.value.status?.isCharging == true && !_uiState.value.isDemo) {
-            WatchdogScheduler.scheduleChargingMonitor(app, delayMinutes = 10L)
+            WatchdogScheduler.scheduleChargingMonitor(app, delayMinutes = 10L, fromSelf = false)
         }
     }
 
@@ -580,15 +647,16 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
             } else if (status.isCharging) {
                 val isNewSession = status.soc < (prevCharge.lastSoc - 3.0) ||
                     (prevCharge.targetAlertSentForSession && status.soc < (watchdog.chargeTargetPercent - 5).toDouble())
+                val nextTargetSent = if (isNewSession) false else prevCharge.targetAlertSentForSession
                 storage.saveChargeAlertState(
                     prevCharge.copy(
                         lastWasCharging = true,
                         lastSoc = status.soc,
-                        targetAlertSentForSession = if (isNewSession) false else prevCharge.targetAlertSentForSession,
+                        targetAlertSentForSession = nextTargetSent,
                         faultAlertSentForSession = if (isNewSession) false else prevCharge.faultAlertSentForSession,
                     ),
                 )
-                if (watchdog.chargeTargetAlertEnabled || watchdog.chargeFaultAlertEnabled) {
+                if (!nextTargetSent && (watchdog.chargeTargetAlertEnabled || watchdog.chargeFaultAlertEnabled)) {
                     WatchdogScheduler.scheduleChargingMonitor(app, delayMinutes = 10L, fromSelf = false)
                 }
             }
@@ -622,6 +690,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                         ),
                     )
                 }
+                result.status?.let { recordStatusTelemetry(it, isDemo = activeClient.isDemo) }
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(

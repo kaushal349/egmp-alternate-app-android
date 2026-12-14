@@ -168,11 +168,171 @@ private val SunsetDark = darkColorScheme(
     onSurfaceVariant = Color(0xFFD7C2BA),
 )
 
+// 5. IONIQ N Track — Performance Blue + Active Red Accents
+private val IoniqNLight = lightColorScheme(
+    primary = Color(0xFF0063A8),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFCDE5FF),
+    onPrimaryContainer = Color(0xFF001D36),
+    secondary = Color(0xFFB3261E),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFFFDAD8),
+    onSecondaryContainer = Color(0xFF410006),
+    tertiary = Color(0xFF9C2C2C),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFFFDAD7),
+    onTertiaryContainer = Color(0xFF3E050A),
+    surface = Color(0xFFF5F9FD),
+    onSurface = Color(0xFF141A21),
+    surfaceVariant = Color(0xFFE2ECF5),
+    onSurfaceVariant = Color(0xFF46515E),
+)
+
+private val IoniqNDark = darkColorScheme(
+    primary = Color(0xFF6DB8FF),
+    onPrimary = Color(0xFF002B4D),
+    primaryContainer = Color(0xFF103252),
+    onPrimaryContainer = Color(0xFFD4EBFF),
+    secondary = Color(0xFFFFB4AE),
+    onSecondary = Color(0xFF68000A),
+    secondaryContainer = Color(0xFF3D181B),
+    onSecondaryContainer = Color(0xFFFFDAD8),
+    tertiary = Color(0xFFFFB3AC),
+    onTertiary = Color(0xFF5F1418),
+    tertiaryContainer = Color(0xFF4A191D),
+    onTertiaryContainer = Color(0xFFFFDAD7),
+    surface = Color(0xFF0D1014),
+    onSurface = Color(0xFFE8EEF5),
+    surfaceVariant = Color(0xFF1A2029),
+    onSurfaceVariant = Color(0xFFB5C2D1),
+)
+
+// 6. Shooting Star Matte — Titanium Silver & Liquid Platinum
+private val ShootingStarLight = lightColorScheme(
+    primary = Color(0xFF434A56),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFDCE1EA),
+    onPrimaryContainer = Color(0xFF151920),
+    secondary = Color(0xFF5A606D),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFE2E5EC),
+    onSecondaryContainer = Color(0xFF1D2129),
+    tertiary = Color(0xFF4F5A69),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFD6DCE6),
+    onTertiaryContainer = Color(0xFF171C24),
+    surface = Color(0xFFF7F8FA),
+    onSurface = Color(0xFF191B1F),
+    surfaceVariant = Color(0xFFE6E8EE),
+    onSurfaceVariant = Color(0xFF4A4E57),
+)
+
+private val ShootingStarDark = darkColorScheme(
+    primary = Color(0xFFCFD5DF),
+    onPrimary = Color(0xFF1C2026),
+    primaryContainer = Color(0xFF2C3038),
+    onPrimaryContainer = Color(0xFFF0F2F7),
+    secondary = Color(0xFFB8BEC9),
+    onSecondary = Color(0xFF252931),
+    secondaryContainer = Color(0xFF272A31),
+    onSecondaryContainer = Color(0xFFDFE3EB),
+    tertiary = Color(0xFFC2CAD6),
+    onTertiary = Color(0xFF212832),
+    tertiaryContainer = Color(0xFF333942),
+    onTertiaryContainer = Color(0xFFE8ECF2),
+    surface = Color(0xFF121316),
+    onSurface = Color(0xFFECEDF0),
+    surfaceVariant = Color(0xFF23252B),
+    onSurfaceVariant = Color(0xFFB8BCC4),
+)
+
+// 7. Digital Teal — Iridescent Deep Teal & Luminous Seafoam
+private val DigitalTealLight = lightColorScheme(
+    primary = Color(0xFF006A6A),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFF97F8F6),
+    onPrimaryContainer = Color(0xFF002020),
+    secondary = Color(0xFF4A6363),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFCCE8E8),
+    onSecondaryContainer = Color(0xFF051F20),
+    tertiary = Color(0xFF4B607C),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFCBE6FF),
+    onTertiaryContainer = Color(0xFF001E30),
+    surface = Color(0xFFF3FAFA),
+    onSurface = Color(0xFF131E1F),
+    surfaceVariant = Color(0xFFDDECEC),
+    onSurfaceVariant = Color(0xFF3F4E50),
+)
+
+private val DigitalTealDark = darkColorScheme(
+    primary = Color(0xFF5EE2E0),
+    onPrimary = Color(0xFF003737),
+    primaryContainer = Color(0xFF004F50),
+    onPrimaryContainer = Color(0xFF97F8F6),
+    secondary = Color(0xFFB0CCCC),
+    onSecondary = Color(0xFF1B3535),
+    secondaryContainer = Color(0xFF1E3638),
+    onSecondaryContainer = Color(0xFFC8E6E7),
+    tertiary = Color(0xFFB3C8E8),
+    onTertiary = Color(0xFF1C314B),
+    tertiaryContainer = Color(0xFF1E3A4A),
+    onTertiaryContainer = Color(0xFFC4E7FF),
+    surface = Color(0xFF0C1516),
+    onSurface = Color(0xFFDFECEC),
+    surfaceVariant = Color(0xFF1A282A),
+    onSurfaceVariant = Color(0xFFB2C7C8),
+)
+
+// 8. Royal Amethyst — Deep Obsidian & Luminous Electric Violet
+private val AmethystLight = lightColorScheme(
+    primary = Color(0xFF673AB7),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFEADDFF),
+    onPrimaryContainer = Color(0xFF22005D),
+    secondary = Color(0xFF625B71),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFE8DEF8),
+    onSecondaryContainer = Color(0xFF1D192B),
+    tertiary = Color(0xFF7D5260),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFFFD8F0),
+    onTertiaryContainer = Color(0xFF311126),
+    surface = Color(0xFFFAF8FF),
+    onSurface = Color(0xFF1C1826),
+    surfaceVariant = Color(0xFFECE6F8),
+    onSurfaceVariant = Color(0xFF4B445C),
+)
+
+private val AmethystDark = darkColorScheme(
+    primary = Color(0xFFCBB4FF),
+    onPrimary = Color(0xFF351672),
+    primaryContainer = Color(0xFF4B2B8E),
+    onPrimaryContainer = Color(0xFFEADDFF),
+    secondary = Color(0xFFCCC2DC),
+    onSecondary = Color(0xFF332D41),
+    secondaryContainer = Color(0xFF322847),
+    onSecondaryContainer = Color(0xFFE4DAFA),
+    tertiary = Color(0xFFEFB8D8),
+    onTertiary = Color(0xFF49253C),
+    tertiaryContainer = Color(0xFF4A2545),
+    onTertiaryContainer = Color(0xFFFFD7F5),
+    surface = Color(0xFF12101A),
+    onSurface = Color(0xFFEAE5F5),
+    surfaceVariant = Color(0xFF231E33),
+    onSurfaceVariant = Color(0xFFC5BDD9),
+)
+
 fun themeSwatchColor(theme: AppTheme): Color = when (theme) {
     AppTheme.OCEAN -> Color(0xFF0C4A9E)
     AppTheme.EMERALD -> Color(0xFF00875F)
     AppTheme.MIDNIGHT_OLED -> Color(0xFF00B8E6)
     AppTheme.SUNSET -> Color(0xFFD15B26)
+    AppTheme.IONIQ_N -> Color(0xFF57A7F5)
+    AppTheme.SHOOTING_STAR -> Color(0xFF7E8794)
+    AppTheme.DIGITAL_TEAL -> Color(0xFF008B8B)
+    AppTheme.AMETHYST -> Color(0xFF8B5CF6)
 }
 
 fun resolveColorScheme(theme: AppTheme, darkTheme: Boolean): ColorScheme = when (theme) {
@@ -180,6 +340,10 @@ fun resolveColorScheme(theme: AppTheme, darkTheme: Boolean): ColorScheme = when 
     AppTheme.EMERALD -> if (darkTheme) EmeraldDark else EmeraldLight
     AppTheme.MIDNIGHT_OLED -> if (darkTheme) MidnightOledDark else MidnightOledLight
     AppTheme.SUNSET -> if (darkTheme) SunsetDark else SunsetLight
+    AppTheme.IONIQ_N -> if (darkTheme) IoniqNDark else IoniqNLight
+    AppTheme.SHOOTING_STAR -> if (darkTheme) ShootingStarDark else ShootingStarLight
+    AppTheme.DIGITAL_TEAL -> if (darkTheme) DigitalTealDark else DigitalTealLight
+    AppTheme.AMETHYST -> if (darkTheme) AmethystDark else AmethystLight
 }
 
 @Composable

@@ -1,7 +1,16 @@
 package com.bluewink.android.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -15,19 +24,23 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Air
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.EvStation
+import androidx.compose.material.icons.rounded.LocalParking
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.PowerOff
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -40,13 +53,23 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -67,6 +90,7 @@ fun StatusScreen(
     onRefresh: () -> Unit,
     onWakeVehicle: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenParking: () -> Unit = {},
     onTryDemo: () -> Unit,
 ) {
     if (!state.isConnected && !state.isLoading) {
@@ -138,11 +162,12 @@ fun StatusScreen(
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            // Vehicle header
+            // Vehicle header with stylized License Plate badge + full 17-digit copyable VIN
             state.car?.let { car ->
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = car.nickName.ifBlank { car.modelName },
@@ -161,8 +186,51 @@ fun StatusScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    val plate = state.config.licensePlate.trim()
+                    if (plate.isNotEmpty()) {
+                        LicensePlateBadge(
+                            plate = plate,
+                            onClick = { copyTextToClipboard(context, "License Plate", plate) },
+                        )
+                    }
+                    if (car.vin.isNotBlank()) {
+                        Surface(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(100.dp))
+                                .clickable { copyTextToClipboard(context, "VIN", car.vin) },
+                            shape = RoundedCornerShape(100.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = "VIN",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = car.vin,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.6.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Icon(
+                                    imageVector = Icons.Rounded.ContentCopy,
+                                    contentDescription = "Copy VIN",
+                                    modifier = Modifier.size(13.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
                     if (state.isDemo) {
-                        Spacer(modifier = Modifier.height(6.dp))
                         AssistChip(
                             onClick = {},
                             label = { Text("DEMO MODE", fontWeight = FontWeight.Bold) },
@@ -172,48 +240,65 @@ fun StatusScreen(
             }
 
             state.status?.let { status ->
-                // Battery hero card
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(28.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-                ) {
-                    Column(
+                // Flagship EV Battery Arc Gauge Hero Card
+                BatteryHeroGaugeCard(
+                    status = status,
+                    distanceUnit = distanceUnit,
+                )
+
+                // Quick Parked-Car Shortcut Banner (1-tap jump to Live Car Pointer)
+                state.activeParkedSpot?.let { parked ->
+                    Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 28.dp, horizontal = 24.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
+                            .clip(RoundedCornerShape(20.dp))
+                            .clickable(onClick = onOpenParking),
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
                     ) {
-                        Text(
-                            text = "${status.soc.roundToInt()}%",
-                            fontSize = 62.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                        Text(
-                            text = "Battery",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                        )
-                        if (status.isCharging) {
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(36.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Bolt,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(18.dp),
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.LocalParking,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                val title = if (parked.floorLevel.isNotBlank()) {
+                                    "Car Parked • ${parked.floorLevel}"
+                                } else {
+                                    "Car Parked Spot Saved"
+                                }
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 )
                                 Text(
-                                    text = "Charging",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    text = parked.note.ifBlank { "Tap for live car pointer & offline map" },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                                    maxLines = 1,
                                 )
                             }
+                            Icon(
+                                imageVector = Icons.Rounded.Navigation,
+                                contentDescription = "Guide to car",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
                         }
                     }
                 }
@@ -257,17 +342,11 @@ fun StatusScreen(
                     }
                 }
 
-                // 2x2 quick status grid
+                // 2x2 zero-duplication status grid (Range lives inside Battery Arc; 12V moves up here)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    QuickStatusTile(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Rounded.Speed,
-                        label = "Range",
-                        value = "${status.range} $distanceUnit",
-                    )
                     QuickStatusTile(
                         modifier = Modifier.weight(1f),
                         icon = if (status.locked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
@@ -275,6 +354,13 @@ fun StatusScreen(
                         value = if (status.locked) "Locked" else "Unlocked",
                         accent = !status.locked,
                     )
+                    QuickStatusTile(
+                        modifier = Modifier.weight(1f),
+                        icon = if (status.isPluggedIn) Icons.Rounded.EvStation else Icons.Rounded.PowerOff,
+                        label = "Plug",
+                        value = if (status.isPluggedIn) "Connected" else "Unplugged",
+                        accent = status.isPluggedIn,
+                    )
                 }
 
                 Row(
@@ -283,20 +369,22 @@ fun StatusScreen(
                 ) {
                     QuickStatusTile(
                         modifier = Modifier.weight(1f),
-                        icon = if (status.isPluggedIn) Icons.Rounded.EvStation else Icons.Rounded.PowerOff,
-                        label = "Plug",
-                        value = if (status.isPluggedIn) "Connected" else "Unplugged",
-                    )
-                    QuickStatusTile(
-                        modifier = Modifier.weight(1f),
                         icon = Icons.Rounded.Air,
                         label = "Climate",
                         value = if (status.climateOn) "On" else "Off",
                         accent = status.climateOn,
                     )
+                    val twelveLabel = if (status.twelveSoc in 1..100) "${status.twelveSoc}%" else "—"
+                    QuickStatusTile(
+                        modifier = Modifier.weight(1f),
+                        icon = Icons.Rounded.BatteryChargingFull,
+                        label = "12V Health",
+                        value = twelveLabel,
+                        accent = status.twelveSoc in 1..70,
+                    )
                 }
 
-                // Details card
+                // Slim Details card (zero repeated Range, 12V, Plate, or VIN)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(20.dp),
@@ -309,8 +397,6 @@ fun StatusScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        DetailRow(label = "12V Battery", value = "${status.twelveSoc}%")
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         DetailRow(
                             label = "Power",
                             value = if (status.engineOn) "Ready" else "Off",
@@ -502,6 +588,126 @@ private fun ChargingCard(status: BluelinkStatus) {
 }
 
 @Composable
+private fun BatteryHeroGaugeCard(
+    status: BluelinkStatus,
+    distanceUnit: String,
+) {
+    val socFraction = (status.soc.toFloat() / 100f).coerceIn(0f, 1f)
+    val animatedSweep by animateFloatAsState(
+        targetValue = 240f * socFraction,
+        animationSpec = tween(durationMillis = 700),
+        label = "socArc",
+    )
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val primaryContainer = MaterialTheme.colorScheme.primaryContainer
+    val tertiaryContainer = MaterialTheme.colorScheme.tertiaryContainer
+    val onContainer = MaterialTheme.colorScheme.onPrimaryContainer
+    val trackColor = onContainer.copy(alpha = 0.14f)
+    val arcColor = if (status.isCharging) Color(0xFF00C896) else primaryColor
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(30.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(primaryContainer, tertiaryContainer.copy(alpha = 0.7f)),
+                    ),
+                )
+                .padding(vertical = 22.dp, horizontal = 24.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(
+                    modifier = Modifier.size(196.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val strokePx = 14.dp.toPx()
+                        val pad = strokePx / 2f + 4.dp.toPx()
+                        val arcSize = Size(size.width - pad * 2f, size.height - pad * 2f)
+                        val topLeft = Offset(pad, pad)
+
+                        // Background gauge track (240° sweep)
+                        drawArc(
+                            color = trackColor,
+                            startAngle = 150f,
+                            sweepAngle = 240f,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                        )
+                        // Active charge arc
+                        drawArc(
+                            color = arcColor,
+                            startAngle = 150f,
+                            sweepAngle = animatedSweep,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                        )
+                    }
+
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = "${status.soc.roundToInt()}%",
+                            fontSize = 52.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = onContainer,
+                        )
+                        Text(
+                            text = "${status.range} $distanceUnit",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = onContainer.copy(alpha = 0.82f),
+                        )
+                    }
+                }
+
+                if (status.isCharging) {
+                    Surface(
+                        shape = RoundedCornerShape(100.dp),
+                        color = Color(0xFF00C896).copy(alpha = 0.2f),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = null,
+                                tint = Color(0xFF00A87E),
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Text(
+                                text = if (status.chargingPowerKw > 0.0) {
+                                    "Charging • ${"%.1f".format(status.chargingPowerKw)} kW"
+                                } else {
+                                    "Charging"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold,
+                                color = onContainer,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun QuickStatusTile(
     modifier: Modifier = Modifier,
     icon: ImageVector,
@@ -511,25 +717,38 @@ private fun QuickStatusTile(
 ) {
     Card(
         modifier = modifier,
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f)),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = if (accent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Surface(
+                shape = CircleShape,
+                color = if (accent) {
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                } else {
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = 0.07f)
+                },
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                        tint = if (accent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             Text(
                 text = value,
                 style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
+                fontWeight = FontWeight.Bold,
                 color = if (accent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             )
             Text(
@@ -557,6 +776,53 @@ private fun DetailRow(label: String, value: String, warning: Boolean = false) {
             color = if (warning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
         )
     }
+}
+
+@Composable
+fun LicensePlateBadge(
+    plate: String,
+    compact: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.8.dp, MaterialTheme.colorScheme.primary),
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 8.dp else 12.dp,
+                vertical = if (compact) 4.dp else 5.dp,
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(4.dp)
+                    .height(if (compact) 14.dp else 16.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(MaterialTheme.colorScheme.primary),
+            )
+            Text(
+                text = plate.uppercase(),
+                style = if (compact) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelLarge,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 1.6.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+    }
+}
+
+fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    Toast.makeText(context, "Copied $label", Toast.LENGTH_SHORT).show()
 }
 
 private fun formatChargeTime(mins: Int): String {

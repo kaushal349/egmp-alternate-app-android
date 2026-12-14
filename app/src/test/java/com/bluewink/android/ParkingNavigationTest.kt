@@ -120,6 +120,22 @@ class ParkingNavigationTest {
     }
 
     @Test
+    fun generatesTurnGuidanceAndAlignmentState() {
+        assertEquals("Straight ahead", ParkingNavigationMath.turnGuidanceText(0f))
+        assertEquals("Straight ahead", ParkingNavigationMath.turnGuidanceText(-14f))
+        assertEquals("Slightly to your right", ParkingNavigationMath.turnGuidanceText(30f))
+        assertEquals("Slightly to your left", ParkingNavigationMath.turnGuidanceText(-30f))
+        assertEquals("Turn right", ParkingNavigationMath.turnGuidanceText(90f))
+        assertEquals("Turn left", ParkingNavigationMath.turnGuidanceText(-90f))
+        assertEquals("Behind you — turn around", ParkingNavigationMath.turnGuidanceText(170f))
+
+        assertTrue(ParkingNavigationMath.isAlignedWithCar(10f))
+        assertTrue(ParkingNavigationMath.isAlignedWithCar(-15f))
+        assertFalse(ParkingNavigationMath.isAlignedWithCar(25f))
+        assertFalse(ParkingNavigationMath.isAlignedWithCar(null))
+    }
+
+    @Test
     fun storagePersistsActiveSpotHistoryAndParkingSettings() {
         val storage = BluewinkStorage(InMemoryKeyValueStore())
         val spot = ParkedSpot(

@@ -22,10 +22,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class BluetoothParkingReceiver : BroadcastReceiver() {
     @SuppressLint("MissingPermission")
@@ -43,41 +46,55 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
             null
         }
         val deviceAddress = runCatching { device.address }.getOrNull()
+        val eventTimeMs = System.currentTimeMillis()
+
+        // Record latest connect timestamp immediately so any in-flight disconnect GPS wait aborts cleanly
+        if (action == BluetoothDevice.ACTION_ACL_CONNECTED) {
+            lastConnectSignalMs = eventTimeMs
+        }
 
         val pendingResult = goAsync()
         receiverScope.launch {
             try {
-                val storage = runCatching { BluewinkStorage.getInstance(appContext) }.getOrNull() ?: return@launch
-                val settings = storage.loadParkingSettings()
+                receiverMutex.withLock {
+                    val storage = runCatching { BluewinkStorage.getInstance(appContext) }.getOrNull() ?: return@withLock
+                    val settings = storage.loadParkingSettings()
 
-                // Match car Bluetooth device independently of autoParkEnabled so watchdogs & auto-trips still work
-                if (!ParkingNavigationMath.matchesCarBluetoothDevice(
-                        deviceName = deviceName,
-                        deviceAddress = deviceAddress,
-                        settings = settings,
-                        requireAutoParkEnabled = false,
-                    )
-                ) {
-                    return@launch
-                }
-
-                when (action) {
-                    BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                        handleCarDisconnected(
-                            context = appContext,
-                            storage = storage,
+                    // Match car Bluetooth device independently of autoParkEnabled so watchdogs & auto-trips still work
+                    if (!ParkingNavigationMath.matchesCarBluetoothDevice(
                             deviceName = deviceName,
-                            autoParkEnabled = settings.autoParkEnabled,
-                            notify = settings.notifyOnAutoPark,
+                            deviceAddress = deviceAddress,
+                            settings = settings,
+                            requireAutoParkEnabled = false,
                         )
+                    ) {
+                        return@withLock
                     }
-                    BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                        handleCarReconnected(
-                            context = appContext,
-                            storage = storage,
-                            deviceName = deviceName,
-                            autoClearParking = settings.autoClearOnReconnect,
-                        )
+
+                    when (action) {
+                        BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                            // Debounce simultaneous disconnects (e.g. car BT + wireless Android Auto USB dongle)
+                            if ((eventTimeMs - lastHandledDisconnectMs) < DUPLICATE_DISCONNECT_DEBOUNCE_MS) {
+                                return@withLock
+                            }
+                            lastHandledDisconnectMs = eventTimeMs
+                            handleCarDisconnected(
+                                context = appContext,
+                                storage = storage,
+                                deviceName = deviceName,
+                                autoParkEnabled = settings.autoParkEnabled,
+                                notify = settings.notifyOnAutoPark,
+                                disconnectTimeMs = eventTimeMs,
+                            )
+                        }
+                        BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                            handleCarReconnected(
+                                context = appContext,
+                                storage = storage,
+                                deviceName = deviceName,
+                                autoClearParking = settings.autoClearOnReconnect,
+                            )
+                        }
                     }
                 }
             } finally {
@@ -92,12 +109,18 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         deviceName: String?,
         autoParkEnabled: Boolean,
         notify: Boolean,
+        disconnectTimeMs: Long,
     ) {
         val hasLocPerm = BluetoothParkingHelper.hasAnyLocationPermission(context)
         val location = if (hasLocPerm) {
             captureBestOfflineLocation(context, timeoutMs = 6_000L)
         } else {
             null
+        }
+
+        // If the car reconnected while we were waiting for GPS, abort pinning/watchdog so we don't fire while driving
+        if (lastConnectSignalMs > disconnectTimeMs) {
+            return
         }
 
         if (autoParkEnabled) {
@@ -129,10 +152,8 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
             }
         }
 
-        // Always finalize offline automatic trip log (even if auto-park is disabled or GPS was unavailable)
         finalizeDriveTripIfPresent(storage, location, deviceName)
 
-        // Schedule delayed free Bluelink Basic watchdog (Forgot-to-Lock, 12V health, Charge monitor, Trip sync)
         val watchdogSettings = storage.loadWatchdogSettings()
         if (watchdogSettings.lockWatchdogEnabled ||
             watchdogSettings.twelveVoltAlertEnabled ||
@@ -153,9 +174,7 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         autoClearParking: Boolean,
     ) {
         val now = System.currentTimeMillis()
-        // Cancel any pending post-park check from a quick stop so we don't fire false "unlocked" alerts while driving
         WatchdogScheduler.cancelPostParkCheck(context)
-        // Driving means unplugged — reset per-session charge alert flags so the next charging session always alerts
         storage.saveChargeAlertState(ChargeAlertState())
         WatchdogScheduler.cancelChargingMonitor(context)
 
@@ -169,7 +188,6 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
             }
         }
 
-        // Start a fresh automatic drive session snapshot for the Trip Log
         val watchdogSettings = storage.loadWatchdogSettings()
         if (watchdogSettings.autoTripLogEnabled) {
             val existing = storage.loadActiveDriveSession()
@@ -203,7 +221,6 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         deviceName: String?,
     ) {
         val session = storage.loadActiveDriveSession() ?: return
-        // Always clear active drive session on disconnect so subsequent drives never overwrite this trip
         storage.clearActiveDriveSession()
 
         val watchdogSettings = storage.loadWatchdogSettings()
@@ -259,15 +276,24 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
 
     companion object {
         private const val RECONNECT_DEBOUNCE_MS = 2 * 60 * 1000L
+        private const val DUPLICATE_DISCONNECT_DEBOUNCE_MS = 6_000L
         private const val MAX_STALE_LOCATION_MS = 10 * 60 * 1000L
         private const val MAX_CACHED_STATUS_AGE_MS = 18 * 60 * 60 * 1000L
+        private const val FINE_ACCURACY_EARLY_FINISH_METERS = 25f
+
+        @Volatile
+        private var lastConnectSignalMs: Long = 0L
+
+        @Volatile
+        private var lastHandledDisconnectMs: Long = 0L
+
+        private val receiverMutex = Mutex()
         private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private val locationExecutor = Executors.newCachedThreadPool()
 
         /**
-         * Races all enabled location providers in PARALLEL under a single total timeout budget
-         * (preventing BroadcastReceiver 10s ANRs indoors/underground), then falls back to the
-         * freshest accurate last-known location.
+         * Races all enabled location providers in parallel under a single timeout budget,
+         * only finishing early on a fine fix (<= 25m) so coarse Network fixes never cancel GPS/Fused.
          */
         @SuppressLint("MissingPermission")
         suspend fun captureBestOfflineLocation(context: Context, timeoutMs: Long = 6_000L): Location? {
@@ -278,7 +304,8 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val providers = buildList {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                        locationManager.allProviders.contains(LocationManager.FUSED_PROVIDER)
+                        locationManager.allProviders.contains(LocationManager.FUSED_PROVIDER) &&
+                        runCatching { locationManager.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(true)
                     ) {
                         add(LocationManager.FUSED_PROVIDER)
                     }
@@ -291,9 +318,26 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
                 }
 
                 if (providers.isNotEmpty()) {
-                    val result = CompletableDeferred<Location?>()
+                    val done = CompletableDeferred<Location?>()
+                    val bestCandidate = AtomicReference<Location?>(null)
                     val remaining = AtomicInteger(providers.size)
                     val signals = providers.map { CancellationSignal() }
+
+                    fun consider(loc: Location?) {
+                        if (loc != null) {
+                            bestCandidate.updateAndGet { current ->
+                                if (current == null || isBetterFix(loc, current)) loc else current
+                            }
+                            val isFine = loc.hasAccuracy() && loc.accuracy <= FINE_ACCURACY_EARLY_FINISH_METERS
+                            if (isFine) {
+                                done.complete(bestCandidate.get())
+                                return
+                            }
+                        }
+                        if (remaining.decrementAndGet() == 0) {
+                            done.complete(bestCandidate.get())
+                        }
+                    }
 
                     providers.forEachIndexed { idx, provider ->
                         runCatching {
@@ -301,21 +345,13 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
                                 provider,
                                 signals[idx],
                                 locationExecutor,
-                            ) { loc ->
-                                if (loc != null) {
-                                    result.complete(loc)
-                                } else if (remaining.decrementAndGet() == 0) {
-                                    result.complete(null)
-                                }
-                            }
+                            ) { loc -> consider(loc) }
                         }.onFailure {
-                            if (remaining.decrementAndGet() == 0) {
-                                result.complete(null)
-                            }
+                            consider(null)
                         }
                     }
 
-                    val fresh = withTimeoutOrNull(timeoutMs) { result.await() }
+                    val fresh = withTimeoutOrNull(timeoutMs) { done.await() } ?: bestCandidate.get()
                     signals.forEach { runCatching { it.cancel() } }
                     if (fresh != null) return fresh
                 }
@@ -333,6 +369,12 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
                 val accuracy = if (loc.hasAccuracy()) loc.accuracy.toDouble() else 100.0
                 accuracy + agePenalty
             }
+        }
+
+        private fun isBetterFix(candidate: Location, current: Location): Boolean {
+            val candAcc = if (candidate.hasAccuracy()) candidate.accuracy else 150f
+            val currAcc = if (current.hasAccuracy()) current.accuracy else 150f
+            return candAcc < currAcc
         }
     }
 }
