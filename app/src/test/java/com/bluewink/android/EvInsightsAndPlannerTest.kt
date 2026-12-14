@@ -176,6 +176,15 @@ class EvInsightsAndPlannerTest {
         )
         assertNull(stepDuplicate.targetReachedAlert)
 
+        // New charging session starting at 50% resets sticky session flag even if unplugged check was missed
+        val newSession = EvInsightsCalculator.evaluateChargeMonitor(
+            status = baseStatus(soc = 50.0, isCharging = true, isPluggedIn = true),
+            prev = stepTarget.nextState,
+            settings = settings,
+        )
+        assertFalse(newSession.nextState.targetAlertSentForSession)
+        assertTrue(newSession.shouldKeepMonitoring)
+
         // Unplugged -> resets state
         val stepUnplugged = EvInsightsCalculator.evaluateChargeMonitor(
             status = baseStatus(soc = 81.0, isCharging = false, isPluggedIn = false),
@@ -208,10 +217,35 @@ class EvInsightsAndPlannerTest {
             samples = listOf(TwelveVoltSample(1000L, 88, isParked = true), TwelveVoltSample(2000L, 76, isParked = true)),
             currentPercent = 76,
             lowThreshold = 70,
+            currentlyParked = true,
         )
         assertEquals(TwelveVoltHealthStatus.ALERT, sharpDrop.status)
         assertTrue(sharpDrop.shouldAlert)
         assertEquals(12, sharpDrop.parkedDropDelta)
+
+        // Missing/zero 12V reading (0%) must NOT trigger a false-alarm critical alert
+        val missingReading = EvInsightsCalculator.analyzeTwelveVoltHealth(
+            samples = listOf(TwelveVoltSample(1000L, 86, isParked = true)),
+            currentPercent = 0,
+            lowThreshold = 70,
+        )
+        assertEquals(TwelveVoltHealthStatus.HEALTHY, missingReading.status)
+        assertFalse(missingReading.shouldAlert)
+        assertEquals(86, missingReading.latestPercent)
+
+        // Non-adjacent parked drop separated by a driving sample does not trigger false parked drop alert
+        val acrossDrive = EvInsightsCalculator.analyzeTwelveVoltHealth(
+            samples = listOf(
+                TwelveVoltSample(1000L, 90, isParked = true),
+                TwelveVoltSample(2000L, 82, isParked = false),
+                TwelveVoltSample(3000L, 78, isParked = true),
+            ),
+            currentPercent = 78,
+            lowThreshold = 70,
+            currentlyParked = true,
+        )
+        assertEquals(TwelveVoltHealthStatus.WATCH, acrossDrive.status)
+        assertFalse(acrossDrive.shouldAlert)
     }
 
     @Test
@@ -246,6 +280,11 @@ class EvInsightsAndPlannerTest {
 
         val overdue = EvInsightsCalculator.evaluateMaintenanceItem(tireRotation, currentOdometerMiles = 15_200)
         assertEquals(MaintenanceUrgency.OVERDUE, overdue.urgency)
+
+        // Unlogged item past interval stays OVERDUE (never silently auto-resets at interval + 1)
+        val unlogged = MaintenanceItem("tire2", "Tire Rotation", intervalMiles = 7_500, lastCompletedOdometer = 0)
+        val unloggedOverdue = EvInsightsCalculator.evaluateMaintenanceItem(unlogged, currentOdometerMiles = 15_001)
+        assertEquals(MaintenanceUrgency.OVERDUE, unloggedOverdue.urgency)
     }
 
     @Test

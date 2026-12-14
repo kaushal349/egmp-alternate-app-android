@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.abs
 
 data class LiveNavigationTelemetry(
     val latitude: Double? = null,
@@ -35,6 +36,7 @@ data class LiveNavigationTelemetry(
 /**
  * Pure-Android offline GPS + Magnetometer/RotationVector tracker.
  * Works with zero internet / in Airplane Mode using device GPS satellites and compass sensors.
+ * Remaps sensor coordinates when held upright so the arrow stays stable during normal walking.
  */
 class OfflineLocationCompassTracker(context: Context) {
     private val appContext = context.applicationContext
@@ -44,11 +46,15 @@ class OfflineLocationCompassTracker(context: Context) {
     private val _telemetry = MutableStateFlow(LiveNavigationTelemetry())
     val telemetry: StateFlow<LiveNavigationTelemetry> = _telemetry.asStateFlow()
 
-    private var isStarted = false
+    private var sensorsStarted = false
+    private var locationStarted = false
     private var smoothedHeading: Float? = null
     private var lastLocation: Location? = null
+    private var cachedDeclinationDeg: Float = 0f
+    private var declinationLocation: Location? = null
 
     private val rotationMatrix = FloatArray(9)
+    private val remappedRotationMatrix = FloatArray(9)
     private val orientationAngles = FloatArray(3)
     private var gravityValues: FloatArray? = null
     private var magneticValues: FloatArray? = null
@@ -75,8 +81,7 @@ class OfflineLocationCompassTracker(context: Context) {
             val rawMagneticAzimuthDeg: Float? = when (event.sensor.type) {
                 Sensor.TYPE_ROTATION_VECTOR -> {
                     SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-                    SensorManager.getOrientation(rotationMatrix, orientationAngles)
-                    Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
+                    extractStableAzimuthDegrees(rotationMatrix)
                 }
                 Sensor.TYPE_ACCELEROMETER -> {
                     gravityValues = event.values.clone()
@@ -90,9 +95,8 @@ class OfflineLocationCompassTracker(context: Context) {
             }
 
             if (rawMagneticAzimuthDeg != null) {
-                val declination = computeDeclination(lastLocation)
                 val trueNorthDeg = ParkingNavigationMath.normalizeDegrees(
-                    rawMagneticAzimuthDeg.toDouble() + declination.toDouble(),
+                    rawMagneticAzimuthDeg.toDouble() + cachedDeclinationDeg.toDouble(),
                 ).toFloat()
                 val nextHeading = smoothedHeading?.let { current ->
                     ParkingNavigationMath.smoothAngleDegrees(current, trueNorthDeg, alpha = 0.22f)
@@ -114,13 +118,14 @@ class OfflineLocationCompassTracker(context: Context) {
 
     @SuppressLint("MissingPermission")
     fun start() {
-        if (isStarted) return
-        isStarted = true
         updateGpsEnabledState()
-        startSensors()
+        if (!sensorsStarted) {
+            startSensors()
+        }
 
-        if (!BluetoothParkingHelper.hasAnyLocationPermission(appContext)) return
+        if (locationStarted || !BluetoothParkingHelper.hasAnyLocationPermission(appContext)) return
         val lm = locationManager ?: return
+        locationStarted = true
 
         // Seed immediately with best last-known location so distance appears right away
         val seed = lm.allProviders.mapNotNull { provider ->
@@ -161,10 +166,14 @@ class OfflineLocationCompassTracker(context: Context) {
     }
 
     fun stop() {
-        if (!isStarted) return
-        isStarted = false
-        runCatching { locationManager?.removeUpdates(locationListener) }
-        runCatching { sensorManager?.unregisterListener(sensorListener) }
+        if (locationStarted) {
+            locationStarted = false
+            runCatching { locationManager?.removeUpdates(locationListener) }
+        }
+        if (sensorsStarted) {
+            sensorsStarted = false
+            runCatching { sensorManager?.unregisterListener(sensorListener) }
+        }
     }
 
     fun clearBreadcrumbs() {
@@ -179,6 +188,7 @@ class OfflineLocationCompassTracker(context: Context) {
         }
         val rotationVector = sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         if (rotationVector != null) {
+            sensorsStarted = true
             sm.registerListener(sensorListener, rotationVector, SensorManager.SENSOR_DELAY_UI)
             _telemetry.update { it.copy(hasCompassSensor = true) }
             return
@@ -187,6 +197,7 @@ class OfflineLocationCompassTracker(context: Context) {
         val accel = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         val mag = sm.getDefaultSensor(Sensor.TYPE_MAGNETIC_FIELD)
         if (accel != null && mag != null) {
+            sensorsStarted = true
             sm.registerListener(sensorListener, accel, SensorManager.SENSOR_DELAY_UI)
             sm.registerListener(sensorListener, mag, SensorManager.SENSOR_DELAY_UI)
             _telemetry.update { it.copy(hasCompassSensor = true) }
@@ -195,9 +206,29 @@ class OfflineLocationCompassTracker(context: Context) {
         }
     }
 
+    /**
+     * Prevents gimbal lock when the user holds the phone upright while walking by remapping the
+     * Z-axis forward whenever the device pitch exceeds ~55 degrees.
+     */
+    private fun extractStableAzimuthDegrees(matrix: FloatArray): Float {
+        SensorManager.getOrientation(matrix, orientationAngles)
+        val pitchDeg = Math.toDegrees(orientationAngles[1].toDouble())
+        return if (abs(pitchDeg) > 55.0) {
+            SensorManager.remapCoordinateSystem(
+                matrix,
+                SensorManager.AXIS_X,
+                SensorManager.AXIS_Z,
+                remappedRotationMatrix,
+            )
+            SensorManager.getOrientation(remappedRotationMatrix, orientationAngles)
+            Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
+        } else {
+            Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
+        }
+    }
+
     private fun handleNewLocation(location: Location) {
         val previous = lastLocation
-        // Reject wildly worse network jumps when we already have a recent accurate GPS fix
         if (previous != null) {
             val prevAgeMs = location.time - previous.time
             val isMuchWorse = location.hasAccuracy() && previous.hasAccuracy() &&
@@ -208,6 +239,8 @@ class OfflineLocationCompassTracker(context: Context) {
         }
 
         lastLocation = location
+        updateCachedDeclination(location)
+
         _telemetry.update { state ->
             val updatedTrail = appendBreadcrumb(state.breadcrumbs, location.latitude, location.longitude)
             state.copy(
@@ -220,6 +253,20 @@ class OfflineLocationCompassTracker(context: Context) {
                 breadcrumbs = updatedTrail,
             )
         }
+    }
+
+    private fun updateCachedDeclination(location: Location) {
+        val prev = declinationLocation
+        if (prev != null && prev.distanceTo(location) < 1_000f) return
+        declinationLocation = location
+        cachedDeclinationDeg = runCatching {
+            GeomagneticField(
+                location.latitude.toFloat(),
+                location.longitude.toFloat(),
+                location.altitude.toFloat(),
+                System.currentTimeMillis(),
+            ).declination
+        }.getOrDefault(0f)
     }
 
     private fun appendBreadcrumb(
@@ -240,20 +287,7 @@ class OfflineLocationCompassTracker(context: Context) {
         val m = magneticValues ?: return null
         val success = SensorManager.getRotationMatrix(rotationMatrix, null, g, m)
         if (!success) return null
-        SensorManager.getOrientation(rotationMatrix, orientationAngles)
-        return Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
-    }
-
-    private fun computeDeclination(location: Location?): Float {
-        if (location == null) return 0f
-        return runCatching {
-            GeomagneticField(
-                location.latitude.toFloat(),
-                location.longitude.toFloat(),
-                location.altitude.toFloat(),
-                System.currentTimeMillis(),
-            ).declination
-        }.getOrDefault(0f)
+        return extractStableAzimuthDegrees(rotationMatrix)
     }
 
     private fun updateGpsEnabledState() {

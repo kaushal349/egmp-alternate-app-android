@@ -12,22 +12,23 @@ import android.os.CancellationSignal
 import com.bluewink.android.insights.EvInsightsCalculator
 import com.bluewink.android.insights.WatchdogScheduler
 import com.bluewink.android.model.ActiveDriveSession
+import com.bluewink.android.model.ChargeAlertState
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.ParkedSpot
 import com.bluewink.android.model.ParkingTriggerSource
-import com.bluewink.android.storage.AndroidEncryptedStore
 import com.bluewink.android.storage.BluewinkStorage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.Executors
-import kotlin.coroutines.resume
+import java.util.concurrent.atomic.AtomicInteger
 
 class BluetoothParkingReceiver : BroadcastReceiver() {
+    @SuppressLint("MissingPermission")
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return
         if (action != BluetoothDevice.ACTION_ACL_DISCONNECTED && action != BluetoothDevice.ACTION_ACL_CONNECTED) {
@@ -36,9 +37,6 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
 
         val device = extractBluetoothDevice(intent) ?: return
         val appContext = context.applicationContext
-        val storage = BluewinkStorage(AndroidEncryptedStore(appContext))
-        val settings = storage.loadParkingSettings()
-
         val deviceName = if (BluetoothParkingHelper.hasBluetoothPermission(appContext)) {
             runCatching { device.name }.getOrNull()
         } else {
@@ -46,19 +44,40 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         }
         val deviceAddress = runCatching { device.address }.getOrNull()
 
-        if (!ParkingNavigationMath.matchesCarBluetoothDevice(deviceName, deviceAddress, settings)) {
-            return
-        }
-
         val pendingResult = goAsync()
         receiverScope.launch {
             try {
+                val storage = runCatching { BluewinkStorage.getInstance(appContext) }.getOrNull() ?: return@launch
+                val settings = storage.loadParkingSettings()
+
+                // Match car Bluetooth device independently of autoParkEnabled so watchdogs & auto-trips still work
+                if (!ParkingNavigationMath.matchesCarBluetoothDevice(
+                        deviceName = deviceName,
+                        deviceAddress = deviceAddress,
+                        settings = settings,
+                        requireAutoParkEnabled = false,
+                    )
+                ) {
+                    return@launch
+                }
+
                 when (action) {
                     BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
-                        handleCarDisconnected(appContext, storage, deviceName, settings.notifyOnAutoPark)
+                        handleCarDisconnected(
+                            context = appContext,
+                            storage = storage,
+                            deviceName = deviceName,
+                            autoParkEnabled = settings.autoParkEnabled,
+                            notify = settings.notifyOnAutoPark,
+                        )
                     }
                     BluetoothDevice.ACTION_ACL_CONNECTED -> {
-                        handleCarReconnected(appContext, storage, deviceName, settings.autoClearOnReconnect)
+                        handleCarReconnected(
+                            context = appContext,
+                            storage = storage,
+                            deviceName = deviceName,
+                            autoClearParking = settings.autoClearOnReconnect,
+                        )
                     }
                 }
             } finally {
@@ -71,45 +90,46 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         context: Context,
         storage: BluewinkStorage,
         deviceName: String?,
+        autoParkEnabled: Boolean,
         notify: Boolean,
     ) {
-        if (!BluetoothParkingHelper.hasAnyLocationPermission(context)) {
-            if (notify) {
-                ParkingNotificationHelper.showLocationUnavailableNotification(context, deviceName)
-            }
-            return
-        }
-
-        val location = captureBestOfflineLocation(context, timeoutMs = 6_500L)
-        if (location == null) {
-            if (notify) {
-                ParkingNotificationHelper.showLocationUnavailableNotification(context, deviceName)
-            }
+        val hasLocPerm = BluetoothParkingHelper.hasAnyLocationPermission(context)
+        val location = if (hasLocPerm) {
+            captureBestOfflineLocation(context, timeoutMs = 6_000L)
         } else {
-            // Archive previous active spot before saving the new one
-            storage.loadActiveParkedSpot()?.let { previous ->
-                storage.appendParkingHistory(previous)
-            }
+            null
+        }
 
-            val spot = ParkedSpot(
-                id = UUID.randomUUID().toString(),
-                latitude = location.latitude,
-                longitude = location.longitude,
-                altitudeMeters = if (location.hasAltitude()) location.altitude else null,
-                accuracyMeters = if (location.hasAccuracy()) location.accuracy else null,
-                parkedAtMs = System.currentTimeMillis(),
-                source = ParkingTriggerSource.BLUETOOTH_AUTO,
-                deviceName = deviceName,
-            )
-            storage.saveActiveParkedSpot(spot)
-            ParkingTimerScheduler.cancel(context)
+        if (autoParkEnabled) {
+            if (location == null) {
+                if (notify) {
+                    ParkingNotificationHelper.showLocationUnavailableNotification(context, deviceName)
+                }
+            } else {
+                storage.loadActiveParkedSpot()?.let { previous ->
+                    storage.appendParkingHistory(previous)
+                }
 
-            if (notify) {
-                ParkingNotificationHelper.showAutoParkedNotification(context, spot)
+                val spot = ParkedSpot(
+                    id = UUID.randomUUID().toString(),
+                    latitude = location.latitude,
+                    longitude = location.longitude,
+                    altitudeMeters = if (location.hasAltitude()) location.altitude else null,
+                    accuracyMeters = if (location.hasAccuracy()) location.accuracy else null,
+                    parkedAtMs = System.currentTimeMillis(),
+                    source = ParkingTriggerSource.BLUETOOTH_AUTO,
+                    deviceName = deviceName,
+                )
+                storage.saveActiveParkedSpot(spot)
+                ParkingTimerScheduler.cancel(context)
+
+                if (notify) {
+                    ParkingNotificationHelper.showAutoParkedNotification(context, spot)
+                }
             }
         }
 
-        // Finalize offline automatic trip log if a drive was started when Bluetooth connected
+        // Always finalize offline automatic trip log (even if auto-park is disabled or GPS was unavailable)
         finalizeDriveTripIfPresent(storage, location, deviceName)
 
         // Schedule delayed free Bluelink Basic watchdog (Forgot-to-Lock, 12V health, Charge monitor, Trip sync)
@@ -133,6 +153,12 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         autoClearParking: Boolean,
     ) {
         val now = System.currentTimeMillis()
+        // Cancel any pending post-park check from a quick stop so we don't fire false "unlocked" alerts while driving
+        WatchdogScheduler.cancelPostParkCheck(context)
+        // Driving means unplugged — reset per-session charge alert flags so the next charging session always alerts
+        storage.saveChargeAlertState(ChargeAlertState())
+        WatchdogScheduler.cancelChargingMonitor(context)
+
         if (autoClearParking) {
             val active = storage.loadActiveParkedSpot()
             if (active != null && (now - active.parkedAtMs) >= RECONNECT_DEBOUNCE_MS) {
@@ -143,20 +169,22 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
             }
         }
 
-        // Start an automatic drive session snapshot for the Trip Log
+        // Start a fresh automatic drive session snapshot for the Trip Log
         val watchdogSettings = storage.loadWatchdogSettings()
         if (watchdogSettings.autoTripLogEnabled) {
             val existing = storage.loadActiveDriveSession()
             if (existing == null || (now - existing.startedAtMs) > 6 * 60 * 60_000L) {
                 val cachedSession = storage.loadSession()
+                val sessionFresh = cachedSession != null &&
+                    (now - cachedSession.status.lastStatusCheckMs) <= MAX_CACHED_STATUS_AGE_MS
                 val config = storage.loadConfig()
                 val startLoc = captureBestOfflineLocation(context, timeoutMs = 2_500L)
                 storage.saveActiveDriveSession(
                     ActiveDriveSession(
                         id = UUID.randomUUID().toString(),
                         startedAtMs = now,
-                        startOdometer = cachedSession?.status?.odometer ?: 0,
-                        startSoc = cachedSession?.status?.soc,
+                        startOdometer = if (sessionFresh) cachedSession?.status?.odometer ?: 0 else 0,
+                        startSoc = if (sessionFresh) cachedSession?.status?.soc else null,
                         startLatitude = startLoc?.latitude,
                         startLongitude = startLoc?.longitude,
                         distanceUnit = config?.distanceUnit ?: DistanceUnit.MI,
@@ -174,9 +202,13 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         endLocation: Location?,
         deviceName: String?,
     ) {
+        val session = storage.loadActiveDriveSession() ?: return
+        // Always clear active drive session on disconnect so subsequent drives never overwrite this trip
+        storage.clearActiveDriveSession()
+
         val watchdogSettings = storage.loadWatchdogSettings()
         if (!watchdogSettings.autoTripLogEnabled) return
-        val session = storage.loadActiveDriveSession() ?: return
+
         val now = System.currentTimeMillis()
         val durationMs = now - session.startedAtMs
         if (durationMs < 60_000L) return
@@ -196,9 +228,7 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
             0.0
         }
 
-        // Only log trips with meaningful movement (or leave pending Bluelink odometer sync if > 2 min drive)
         if (gpsMiles < 0.2 && durationMs < 2 * 60_000L) {
-            storage.clearActiveDriveSession()
             return
         }
 
@@ -212,6 +242,8 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
             settings = watchdogSettings,
             deviceName = deviceName ?: session.deviceName,
             pendingBluelinkSync = true,
+            startOdometer = session.startOdometer,
+            startOdometerUnit = session.distanceUnit,
         )
         storage.upsertTripRecord(trip)
     }
@@ -228,16 +260,21 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
     companion object {
         private const val RECONNECT_DEBOUNCE_MS = 2 * 60 * 1000L
         private const val MAX_STALE_LOCATION_MS = 10 * 60 * 1000L
+        private const val MAX_CACHED_STATUS_AGE_MS = 18 * 60 * 60 * 1000L
         private val receiverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private val locationExecutor = Executors.newSingleThreadExecutor()
+        private val locationExecutor = Executors.newCachedThreadPool()
 
+        /**
+         * Races all enabled location providers in PARALLEL under a single total timeout budget
+         * (preventing BroadcastReceiver 10s ANRs indoors/underground), then falls back to the
+         * freshest accurate last-known location.
+         */
         @SuppressLint("MissingPermission")
-        suspend fun captureBestOfflineLocation(context: Context, timeoutMs: Long = 6_500L): Location? {
+        suspend fun captureBestOfflineLocation(context: Context, timeoutMs: Long = 6_000L): Location? {
             if (!BluetoothParkingHelper.hasAnyLocationPermission(context)) return null
             val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
                 ?: return null
 
-            // Prefer fresh fix on API 30+ (uses FUSED or GPS directly, works offline via GPS)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val providers = buildList {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -252,24 +289,34 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
                         add(LocationManager.NETWORK_PROVIDER)
                     }
                 }
-                for (provider in providers) {
-                    val fresh = withTimeoutOrNull(timeoutMs) {
-                        suspendCancellableCoroutine { cont ->
-                            val signal = CancellationSignal()
-                            cont.invokeOnCancellation { signal.cancel() }
-                            runCatching {
-                                locationManager.getCurrentLocation(
-                                    provider,
-                                    signal,
-                                    locationExecutor,
-                                ) { loc ->
-                                    if (cont.isActive) cont.resume(loc)
+
+                if (providers.isNotEmpty()) {
+                    val result = CompletableDeferred<Location?>()
+                    val remaining = AtomicInteger(providers.size)
+                    val signals = providers.map { CancellationSignal() }
+
+                    providers.forEachIndexed { idx, provider ->
+                        runCatching {
+                            locationManager.getCurrentLocation(
+                                provider,
+                                signals[idx],
+                                locationExecutor,
+                            ) { loc ->
+                                if (loc != null) {
+                                    result.complete(loc)
+                                } else if (remaining.decrementAndGet() == 0) {
+                                    result.complete(null)
                                 }
-                            }.onFailure {
-                                if (cont.isActive) cont.resume(null)
+                            }
+                        }.onFailure {
+                            if (remaining.decrementAndGet() == 0) {
+                                result.complete(null)
                             }
                         }
                     }
+
+                    val fresh = withTimeoutOrNull(timeoutMs) { result.await() }
+                    signals.forEach { runCatching { it.cancel() } }
                     if (fresh != null) return fresh
                 }
             }

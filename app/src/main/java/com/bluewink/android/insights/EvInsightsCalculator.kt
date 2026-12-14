@@ -72,8 +72,11 @@ object EvInsightsCalculator {
         samples: List<TwelveVoltSample>,
         currentPercent: Int?,
         lowThreshold: Int = 70,
+        currentlyParked: Boolean = true,
     ): TwelveVoltAnalysis {
-        val latest = currentPercent ?: samples.lastOrNull()?.percent
+        val validCurrent = currentPercent?.takeIf { it in 1..100 }
+        val validSamples = samples.filter { it.percent in 1..100 }
+        val latest = validCurrent ?: validSamples.lastOrNull()?.percent
         if (latest == null) {
             return TwelveVoltAnalysis(
                 latestPercent = null,
@@ -85,14 +88,19 @@ object EvInsightsCalculator {
             )
         }
 
-        val recent = samples.takeLast(14)
+        val recent = validSamples.takeLast(14)
         val minRecent = (recent.map { it.percent } + latest).minOrNull() ?: latest
 
-        // Check if 12V dropped sharply between consecutive parked readings
-        val parkedSamples = recent.filter { it.isParked }
-        val dropDelta = if (parkedSamples.size >= 2) {
-            val prev = parkedSamples[parkedSamples.size - 2].percent
-            (prev - latest).coerceAtLeast(0)
+        // Only detect a parked drop between two ADJACENT parked readings within 48 hours
+        val dropDelta = if (currentlyParked && recent.size >= 2) {
+            val prev = recent[recent.size - 2]
+            val last = recent.last()
+            val windowMs = (last.timestampMs - prev.timestampMs).coerceAtLeast(0L)
+            if (prev.isParked && last.isParked && windowMs <= 48 * 60 * 60_000L) {
+                (prev.percent - latest).coerceAtLeast(0)
+            } else {
+                0
+            }
         } else {
             0
         }
@@ -155,8 +163,14 @@ object EvInsightsCalculator {
         val target = settings.chargeTargetPercent.coerceIn(50, 100)
         var targetAlert: String? = null
         var faultAlert: String? = null
-        var targetSent = prev.targetAlertSentForSession
-        var faultSent = prev.faultAlertSentForSession
+
+        // Detect a brand-new charging session if battery dropped meaningfully below previous reading or below target
+        val isNewChargeSession = status.isCharging && (
+            status.soc < (prev.lastSoc - 3.0) ||
+                (prev.targetAlertSentForSession && status.soc < (target - 5).toDouble())
+            )
+        var targetSent = if (isNewChargeSession) false else prev.targetAlertSentForSession
+        var faultSent = if (isNewChargeSession) false else prev.faultAlertSentForSession
 
         if (settings.chargeTargetAlertEnabled && !targetSent && status.soc >= target.toDouble()) {
             targetAlert = "Battery reached $currentSocInt% (target $target%). Unplug to avoid idle fees."
@@ -197,6 +211,8 @@ object EvInsightsCalculator {
         settings: WatchdogSettings,
         deviceName: String?,
         pendingBluelinkSync: Boolean,
+        startOdometer: Int = 0,
+        startOdometerUnit: com.bluewink.android.model.DistanceUnit = com.bluewink.android.model.DistanceUnit.MI,
     ): TripRecord {
         val safeMiles = distanceMiles.coerceAtLeast(0.0)
         val socUsed = if (startSoc != null && endSoc != null && startSoc > endSoc) {
@@ -226,6 +242,8 @@ object EvInsightsCalculator {
             distanceMiles = safeMiles,
             startSoc = startSoc,
             endSoc = endSoc,
+            startOdometer = startOdometer,
+            startOdometerUnit = startOdometerUnit,
             energyUsedKwh = energyUsedKwh,
             efficiencyMiPerKwh = efficiency,
             estimatedCostUsd = evCost,
@@ -265,17 +283,7 @@ object EvInsightsCalculator {
 
     fun evaluateMaintenanceItem(item: MaintenanceItem, currentOdometerMiles: Int): MaintenanceEvaluation {
         val interval = max(item.intervalMiles, 500)
-        val baseOdo = if (item.lastCompletedOdometer > 0) {
-            item.lastCompletedOdometer
-        } else {
-            // If user hasn't marked a past service yet, align the next interval cleanly above 0
-            // e.g. at 11,000 mi with 7,500 interval -> assumes first 7,500 mi service cycle
-            if (currentOdometerMiles > interval) {
-                ((currentOdometerMiles - 1) / interval) * interval
-            } else {
-                0
-            }
-        }
+        val baseOdo = item.lastCompletedOdometer.coerceAtLeast(0)
         val nextDue = baseOdo + interval
         val remaining = nextDue - currentOdometerMiles
         val drivenSince = (currentOdometerMiles - baseOdo).coerceAtLeast(0)

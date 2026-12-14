@@ -255,6 +255,8 @@ data class TripRecord(
     val distanceMiles: Double,
     val startSoc: Double? = null,
     val endSoc: Double? = null,
+    val startOdometer: Int = 0,
+    val startOdometerUnit: DistanceUnit = DistanceUnit.MI,
     val energyUsedKwh: Double? = null,
     val efficiencyMiPerKwh: Double? = null,
     val estimatedCostUsd: Double? = null,

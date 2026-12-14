@@ -11,8 +11,8 @@ import androidx.work.WorkerParameters
 import com.bluewink.android.api.BluelinkFactory
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.TwelveVoltSample
+import com.bluewink.android.model.WatchdogSettings
 import com.bluewink.android.parking.ParkingEventBus
-import com.bluewink.android.storage.AndroidEncryptedStore
 import com.bluewink.android.storage.BluewinkStorage
 import java.util.concurrent.TimeUnit
 
@@ -37,7 +37,17 @@ object WatchdogScheduler {
         }
     }
 
-    fun scheduleChargingMonitor(context: Context, delayMinutes: Long = 10L) {
+    fun cancelPostParkCheck(context: Context) {
+        runCatching {
+            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(WORK_POST_PARK)
+        }
+    }
+
+    fun scheduleChargingMonitor(
+        context: Context,
+        delayMinutes: Long = 10L,
+        fromSelf: Boolean = false,
+    ) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
@@ -45,10 +55,11 @@ object WatchdogScheduler {
             .setInitialDelay(delayMinutes, TimeUnit.MINUTES)
             .setConstraints(constraints)
             .build()
+        val policy = if (fromSelf) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.REPLACE
         runCatching {
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 WORK_CHARGE_MONITOR,
-                ExistingWorkPolicy.REPLACE,
+                policy,
                 request,
             )
         }
@@ -66,36 +77,46 @@ class PostParkWatchdogWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        val storage = BluewinkStorage(AndroidEncryptedStore(applicationContext))
+        val storage = runCatching { BluewinkStorage.getInstance(applicationContext) }.getOrNull()
+            ?: return Result.success()
         val config = storage.loadConfig() ?: return Result.success()
-        if (config.isDemo || config.auth.username.isBlank()) return Result.success()
+        if (config.isDemo || (config.auth.username.isBlank() && config.auth.refreshToken.isBlank())) {
+            return Result.success()
+        }
 
         val watchdogSettings = storage.loadWatchdogSettings()
-        val snapshot = runCatching {
+        val snapshotResult = runCatching {
             val client = BluelinkFactory.createAndInit(config, storage, refreshAuth = false)
             if (client.loginFailed) return@runCatching null
             client.getStatus(forceUpdate = false, noCache = true, includeLocation = false)
-        }.getOrNull() ?: return Result.success()
+        }
+        if (snapshotResult.isFailure) {
+            return if (runAttemptCount < 2) Result.retry() else Result.success()
+        }
+        val snapshot = snapshotResult.getOrNull() ?: return Result.success()
 
         val status = snapshot.status
         val carName = snapshot.car.nickName.ifBlank { snapshot.car.modelName }.ifBlank { "Your EV" }
 
-        // 1. Record 12V battery sample & check ICCU/12V health
-        val updated12vHistory = storage.appendTwelveVoltSample(
-            TwelveVoltSample(
-                timestampMs = System.currentTimeMillis(),
-                percent = status.twelveSoc,
-                isParked = !status.engineOn,
-            ),
-        )
-        if (watchdogSettings.twelveVoltAlertEnabled) {
-            val analysis = EvInsightsCalculator.analyzeTwelveVoltHealth(
-                samples = updated12vHistory,
-                currentPercent = status.twelveSoc,
-                lowThreshold = watchdogSettings.twelveVoltLowThreshold,
+        // 1. Record 12V battery sample (only when valid 1..100%) & check ICCU/12V health
+        if (status.twelveSoc in 1..100) {
+            val updated12vHistory = storage.appendTwelveVoltSample(
+                TwelveVoltSample(
+                    timestampMs = System.currentTimeMillis(),
+                    percent = status.twelveSoc,
+                    isParked = !status.engineOn,
+                ),
             )
-            if (analysis.shouldAlert) {
-                WatchdogNotificationHelper.showTwelveVoltAlert(applicationContext, carName, analysis.summary)
+            if (watchdogSettings.twelveVoltAlertEnabled) {
+                val analysis = EvInsightsCalculator.analyzeTwelveVoltHealth(
+                    samples = updated12vHistory,
+                    currentPercent = status.twelveSoc,
+                    lowThreshold = watchdogSettings.twelveVoltLowThreshold,
+                    currentlyParked = !status.engineOn,
+                )
+                if (analysis.shouldAlert) {
+                    WatchdogNotificationHelper.showTwelveVoltAlert(applicationContext, carName, analysis.summary)
+                }
             }
         }
 
@@ -105,7 +126,7 @@ class PostParkWatchdogWorker(
             WatchdogNotificationHelper.showLockWatchdogAlert(applicationContext, carName, lockIssues)
         }
 
-        // 3. Refine the most recent pending auto-logged trip using exact Bluelink odometer & SoC
+        // 3. Refine the most recent pending auto-logged trip using its own saved startOdometer & unit
         refinePendingTrip(storage, status.odometer, status.soc, config.distanceUnit, watchdogSettings)
 
         // 4. If plugged in or charging, evaluate & start Charge Target / Idle-Fee Monitor
@@ -119,7 +140,7 @@ class PostParkWatchdogWorker(
             WatchdogNotificationHelper.showChargeAlert(applicationContext, carName, "Charging Stopped Early", it)
         }
         if (chargeEval.shouldKeepMonitoring && (watchdogSettings.chargeTargetAlertEnabled || watchdogSettings.chargeFaultAlertEnabled)) {
-            WatchdogScheduler.scheduleChargingMonitor(applicationContext, delayMinutes = 10L)
+            WatchdogScheduler.scheduleChargingMonitor(applicationContext, delayMinutes = 10L, fromSelf = false)
         } else {
             WatchdogScheduler.cancelChargingMonitor(applicationContext)
         }
@@ -132,34 +153,48 @@ class PostParkWatchdogWorker(
         storage: BluewinkStorage,
         endOdometer: Int,
         endSoc: Double,
-        unit: DistanceUnit,
-        settings: com.bluewink.android.model.WatchdogSettings,
+        endUnit: DistanceUnit,
+        settings: WatchdogSettings,
     ) {
         val trips = storage.loadTripHistory()
         val pending = trips.firstOrNull { it.pendingBluelinkSync } ?: return
-        val activeSession = storage.loadActiveDriveSession()
 
-        val odoDeltaMiles = if (activeSession != null && activeSession.startOdometer > 0 && endOdometer > activeSession.startOdometer) {
-            val rawDelta = (endOdometer - activeSession.startOdometer).toDouble()
-            if (unit == DistanceUnit.KM) rawDelta * 0.621371 else rawDelta
+        val startMiles = if (pending.startOdometer > 0) {
+            if (pending.startOdometerUnit == DistanceUnit.KM) {
+                pending.startOdometer * 0.621371
+            } else {
+                pending.startOdometer.toDouble()
+            }
+        } else {
+            0.0
+        }
+        val endMiles = if (endOdometer > 0) {
+            if (endUnit == DistanceUnit.KM) endOdometer * 0.621371 else endOdometer.toDouble()
+        } else {
+            0.0
+        }
+
+        val odoDeltaMiles = if (startMiles > 0.0 && endMiles > startMiles) {
+            endMiles - startMiles
         } else {
             pending.distanceMiles
         }
 
-        val finalDistance = if (odoDeltaMiles >= 0.3) odoDeltaMiles else pending.distanceMiles
+        val finalDistance = if (odoDeltaMiles >= 0.3 && odoDeltaMiles < 1_000.0) odoDeltaMiles else pending.distanceMiles
         val refined = EvInsightsCalculator.buildTripRecord(
             id = pending.id,
             startedAtMs = pending.startedAtMs,
             endedAtMs = pending.endedAtMs,
             distanceMiles = finalDistance,
-            startSoc = pending.startSoc ?: activeSession?.startSoc,
+            startSoc = pending.startSoc,
             endSoc = endSoc,
             settings = settings,
             deviceName = pending.deviceName,
             pendingBluelinkSync = false,
+            startOdometer = pending.startOdometer,
+            startOdometerUnit = pending.startOdometerUnit,
         )
         storage.upsertTripRecord(refined)
-        storage.clearActiveDriveSession()
     }
 }
 
@@ -168,31 +203,40 @@ class ChargingMonitorWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
     override suspend fun doWork(): Result {
-        val storage = BluewinkStorage(AndroidEncryptedStore(applicationContext))
+        val storage = runCatching { BluewinkStorage.getInstance(applicationContext) }.getOrNull()
+            ?: return Result.success()
         val config = storage.loadConfig() ?: return Result.success()
-        if (config.isDemo || config.auth.username.isBlank()) return Result.success()
+        if (config.isDemo || (config.auth.username.isBlank() && config.auth.refreshToken.isBlank())) {
+            return Result.success()
+        }
 
         val watchdogSettings = storage.loadWatchdogSettings()
         if (!watchdogSettings.chargeTargetAlertEnabled && !watchdogSettings.chargeFaultAlertEnabled) {
             return Result.success()
         }
 
-        val snapshot = runCatching {
+        val snapshotResult = runCatching {
             val client = BluelinkFactory.createAndInit(config, storage, refreshAuth = false)
             if (client.loginFailed) return@runCatching null
             client.getStatus(forceUpdate = false, noCache = true, includeLocation = false)
-        }.getOrNull() ?: return Result.success()
+        }
+        if (snapshotResult.isFailure) {
+            return if (runAttemptCount < 3) Result.retry() else Result.success()
+        }
+        val snapshot = snapshotResult.getOrNull() ?: return Result.success()
 
         val status = snapshot.status
         val carName = snapshot.car.nickName.ifBlank { snapshot.car.modelName }.ifBlank { "Your EV" }
 
-        storage.appendTwelveVoltSample(
-            TwelveVoltSample(
-                timestampMs = System.currentTimeMillis(),
-                percent = status.twelveSoc,
-                isParked = !status.engineOn,
-            ),
-        )
+        if (status.twelveSoc in 1..100) {
+            storage.appendTwelveVoltSample(
+                TwelveVoltSample(
+                    timestampMs = System.currentTimeMillis(),
+                    percent = status.twelveSoc,
+                    isParked = !status.engineOn,
+                ),
+            )
+        }
 
         val prev = storage.loadChargeAlertState()
         val eval = EvInsightsCalculator.evaluateChargeMonitor(status, prev, watchdogSettings)
@@ -205,13 +249,13 @@ class ChargingMonitorWorker(
             WatchdogNotificationHelper.showChargeAlert(applicationContext, carName, "Charging Stopped Early", it)
         }
 
+        ParkingEventBus.notifyUpdated()
+
+        // Use APPEND_OR_REPLACE so we never cancel our own running worker instance
         if (eval.shouldKeepMonitoring) {
-            WatchdogScheduler.scheduleChargingMonitor(applicationContext, delayMinutes = 10L)
-        } else {
-            WatchdogScheduler.cancelChargingMonitor(applicationContext)
+            WatchdogScheduler.scheduleChargingMonitor(applicationContext, delayMinutes = 10L, fromSelf = true)
         }
 
-        ParkingEventBus.notifyUpdated()
         return Result.success()
     }
 }

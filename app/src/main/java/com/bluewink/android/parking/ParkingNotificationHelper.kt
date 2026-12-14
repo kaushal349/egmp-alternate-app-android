@@ -1,6 +1,7 @@
 package com.bluewink.android.parking
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -48,6 +49,7 @@ object ParkingNotificationHelper {
         manager.createNotificationChannel(timerChannel)
     }
 
+    @SuppressLint("MissingPermission")
     fun showAutoParkedNotification(context: Context, spot: ParkedSpot) {
         if (!canPostNotifications(context)) return
         ensureChannels(context)
@@ -67,6 +69,7 @@ object ParkingNotificationHelper {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun showLocationUnavailableNotification(context: Context, deviceName: String?) {
         if (!canPostNotifications(context)) return
         ensureChannels(context)
@@ -85,6 +88,7 @@ object ParkingNotificationHelper {
         }
     }
 
+    @SuppressLint("MissingPermission")
     fun showTimerFinishedNotification(context: Context, label: String?) {
         if (!canPostNotifications(context)) return
         ensureChannels(context)

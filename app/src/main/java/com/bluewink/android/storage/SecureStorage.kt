@@ -41,6 +41,15 @@ class AndroidEncryptedStore(context: Context) : KeyValueStore {
     private companion object {
         const val PREFS_FILE = "bluewink_secure_prefs"
 
+        @Volatile
+        private var instance: AndroidEncryptedStore? = null
+
+        fun getOrCreate(context: Context): AndroidEncryptedStore {
+            return instance ?: synchronized(this) {
+                instance ?: AndroidEncryptedStore(context.applicationContext).also { instance = it }
+            }
+        }
+
         fun createEncryptedPrefs(context: Context): SharedPreferences {
             val masterKey = MasterKey.Builder(context)
                 .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
@@ -53,6 +62,10 @@ class AndroidEncryptedStore(context: Context) : KeyValueStore {
                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
             )
         }
+    }
+
+    internal object Factory {
+        fun shared(context: Context): AndroidEncryptedStore = getOrCreate(context)
     }
 }
 
@@ -92,6 +105,7 @@ class BluewinkStorage(private val store: KeyValueStore) {
 
     fun loadParkingHistory(): List<ParkedSpot> = decode<List<ParkedSpot>>(KEY_PARKING_HISTORY).orEmpty()
     fun saveParkingHistory(history: List<ParkedSpot>) = encode(KEY_PARKING_HISTORY, history)
+    @Synchronized
     fun appendParkingHistory(spot: ParkedSpot, maxEntries: Int = 15): List<ParkedSpot> {
         val updated = (listOf(spot) + loadParkingHistory().filterNot { it.id == spot.id }).take(maxEntries)
         saveParkingHistory(updated)
@@ -106,7 +120,9 @@ class BluewinkStorage(private val store: KeyValueStore) {
     fun saveWatchdogSettings(settings: WatchdogSettings) = encode(KEY_WATCHDOG_SETTINGS, settings)
 
     fun loadTwelveVoltHistory(): List<TwelveVoltSample> = decode<List<TwelveVoltSample>>(KEY_TWELVE_VOLT_HISTORY).orEmpty()
+    @Synchronized
     fun appendTwelveVoltSample(sample: TwelveVoltSample, maxEntries: Int = 60): List<TwelveVoltSample> {
+        if (sample.percent !in 1..100) return loadTwelveVoltHistory()
         val current = loadTwelveVoltHistory()
         val last = current.lastOrNull()
         // Deduplicate rapid identical readings within 10 minutes
@@ -124,6 +140,7 @@ class BluewinkStorage(private val store: KeyValueStore) {
 
     fun loadTripHistory(): List<TripRecord> = decode<List<TripRecord>>(KEY_TRIP_HISTORY).orEmpty()
     fun saveTripHistory(trips: List<TripRecord>) = encode(KEY_TRIP_HISTORY, trips)
+    @Synchronized
     fun upsertTripRecord(trip: TripRecord, maxEntries: Int = 50): List<TripRecord> {
         val updated = (listOf(trip) + loadTripHistory().filterNot { it.id == trip.id }).take(maxEntries)
         saveTripHistory(updated)
@@ -166,6 +183,17 @@ class BluewinkStorage(private val store: KeyValueStore) {
     }
 
     companion object {
+        @Volatile
+        private var sharedInstance: BluewinkStorage? = null
+
+        fun getInstance(context: Context): BluewinkStorage {
+            return sharedInstance ?: synchronized(this) {
+                sharedInstance ?: BluewinkStorage(AndroidEncryptedStore.Factory.shared(context)).also {
+                    sharedInstance = it
+                }
+            }
+        }
+
         const val KEY_CONFIG = "bluewink_config"
         const val KEY_SESSION = "bluewink_session"
         const val KEY_CLIMATE = "bluewink_climate"

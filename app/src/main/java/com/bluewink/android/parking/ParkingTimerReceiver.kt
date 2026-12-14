@@ -5,18 +5,20 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import com.bluewink.android.storage.AndroidEncryptedStore
 import com.bluewink.android.storage.BluewinkStorage
 
 class ParkingTimerReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val appContext = context.applicationContext
-        val storage = BluewinkStorage(AndroidEncryptedStore(appContext))
-        val active = storage.loadActiveParkedSpot()
+        val active = runCatching {
+            BluewinkStorage.getInstance(appContext).loadActiveParkedSpot()
+        }.getOrNull() ?: return
+        if (active.timerEndAtMs == null) return
+
         val label = listOfNotNull(
-            active?.floorLevel?.takeIf { it.isNotBlank() },
-            active?.note?.takeIf { it.isNotBlank() },
-        ).joinToString(" • ").ifBlank { active?.deviceName }
+            active.floorLevel.takeIf { it.isNotBlank() },
+            active.note.takeIf { it.isNotBlank() },
+        ).joinToString(" • ").ifBlank { active.deviceName }
 
         ParkingNotificationHelper.showTimerFinishedNotification(appContext, label)
     }

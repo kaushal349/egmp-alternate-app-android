@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Timeline
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -79,6 +80,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.bluewink.android.insights.ChargerSpeedTier
@@ -90,6 +92,7 @@ import com.bluewink.android.insights.TwelveVoltHealthStatus
 import com.bluewink.android.insights.WeatherCondition
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.MaintenanceItem
+import com.bluewink.android.model.TempUnit
 import com.bluewink.android.model.TripRecord
 import com.bluewink.android.model.TwelveVoltSample
 import com.bluewink.android.model.WatchdogSettings
@@ -143,7 +146,14 @@ fun DriveScreen(
                     selected = selectedSection == section,
                     onClick = { selectedSection = section },
                     leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                    label = { Text(section.label, fontWeight = FontWeight.SemiBold) },
+                    label = {
+                        Text(
+                            text = section.label,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -178,6 +188,7 @@ private fun JourneyPlannerSection(state: CarUiState) {
     val context = LocalContext.current
     val liveSoc = state.status?.soc?.roundToInt()?.coerceIn(5, 100)
     val distanceUnit = state.config.distanceUnit
+    val tempUnit = state.config.tempUnit
     val batteryKwh = state.watchdogSettings.batteryCapacityKwh
 
     var startSoc by remember { mutableFloatStateOf((liveSoc ?: 80).toFloat()) }
@@ -260,8 +271,14 @@ private fun JourneyPlannerSection(state: CarUiState) {
                     shape = RoundedCornerShape(100.dp),
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.12f),
                 ) {
+                    val effValue = if (distanceUnit == DistanceUnit.KM) {
+                        rangeEstimate.effectiveMiPerKwh * 1.60934
+                    } else {
+                        rangeEstimate.effectiveMiPerKwh
+                    }
+                    val effUnit = if (distanceUnit == DistanceUnit.KM) "km/kWh" else "mi/kWh"
                     Text(
-                        text = "${String.format(Locale.US, "%.1f", rangeEstimate.effectiveMiPerKwh)} mi/kWh",
+                        text = "${String.format(Locale.US, "%.1f", effValue)} $effUnit",
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
@@ -327,7 +344,7 @@ private fun JourneyPlannerSection(state: CarUiState) {
                         hasEditedSoc = true
                         startSoc = it
                     },
-                    valueRange = 10f..100f,
+                    valueRange = 5f..100f,
                 )
             }
         }
@@ -343,10 +360,15 @@ private fun JourneyPlannerSection(state: CarUiState) {
             Text("Speed", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 CruisingSpeed.entries.forEach { option ->
+                    val speedText = if (distanceUnit == DistanceUnit.KM) {
+                        "${(option.mph * 1.60934).roundToInt()} km/h"
+                    } else {
+                        option.label
+                    }
                     FilterChip(
                         selected = speed == option,
                         onClick = { speed = option },
-                        label = { Text(option.label) },
+                        label = { Text(speedText) },
                     )
                 }
             }
@@ -354,10 +376,20 @@ private fun JourneyPlannerSection(state: CarUiState) {
             Text("Weather", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 WeatherCondition.entries.forEach { option ->
+                    val detailText = if (tempUnit == TempUnit.C) {
+                        when (option) {
+                            WeatherCondition.MILD -> "15–24°C"
+                            WeatherCondition.HOT -> "32°C+ AC"
+                            WeatherCondition.COLD -> "2–10°C"
+                            WeatherCondition.FREEZING -> "< 0°C"
+                        }
+                    } else {
+                        option.detail
+                    }
                     FilterChip(
                         selected = weather == option,
                         onClick = { weather = option },
-                        label = { Text("${option.label} (${option.detail})") },
+                        label = { Text("${option.label} ($detailText)") },
                     )
                 }
             }
@@ -385,7 +417,7 @@ private fun JourneyPlannerSection(state: CarUiState) {
 
             OutlinedTextField(
                 value = tripDistanceInput,
-                onValueChange = { input -> tripDistanceInput = input.filter { it.isDigit() || it == '.' } },
+                onValueChange = { input -> tripDistanceInput = sanitizeDecimalInput(input) },
                 label = { Text("Trip distance (${distanceUnit.label})") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -415,33 +447,25 @@ private fun JourneyPlannerSection(state: CarUiState) {
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Arrival Buffer", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        listOf(10, 15, 20).forEach { buf ->
-                            FilterChip(
-                                selected = arrivalBuffer == buf,
-                                onClick = { arrivalBuffer = buf },
-                                label = { Text("$buf%") },
-                            )
-                        }
-                    }
+            Text("Arrival Buffer", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(10, 15, 20).forEach { buf ->
+                    FilterChip(
+                        selected = arrivalBuffer == buf,
+                        onClick = { arrivalBuffer = buf },
+                        label = { Text("Arrive ≥ $buf%") },
+                    )
                 }
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Charge To", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        listOf(80, 90).forEach { target ->
-                            FilterChip(
-                                selected = chargeToPercent == target,
-                                onClick = { chargeToPercent = target },
-                                label = { Text("$target%") },
-                            )
-                        }
-                    }
+            }
+
+            Text("Charge To at Stops", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(80, 90).forEach { target ->
+                    FilterChip(
+                        selected = chargeToPercent == target,
+                        onClick = { chargeToPercent = target },
+                        label = { Text("Charge to $target%") },
+                    )
                 }
             }
 
@@ -495,7 +519,7 @@ private fun JourneyPlannerSection(state: CarUiState) {
                     }
                 }
 
-                if (plan.stops.isEmpty()) {
+                if (plan.isFeasible && plan.stops.isEmpty()) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -507,7 +531,7 @@ private fun JourneyPlannerSection(state: CarUiState) {
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                } else {
+                } else if (plan.stops.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         plan.stops.forEach { stop ->
                             Surface(
@@ -562,18 +586,20 @@ private fun JourneyPlannerSection(state: CarUiState) {
                             }
                         }
 
-                        // Arrival finish row
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Icon(Icons.Rounded.Flag, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                            Text(
-                                text = "Arrive at ${formatDist(plan.tripDistanceMiles.roundToInt())} with ~${plan.arrivalSocPercent}% battery",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        // Arrival finish row (only when feasible)
+                        if (plan.isFeasible) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.Flag, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    text = "Arrive at ${formatDist(plan.tripDistanceMiles.roundToInt())} with ~${plan.arrivalSocPercent}% battery",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
                         }
                     }
 
@@ -619,6 +645,7 @@ private fun TripsSection(
     val distanceUnit = state.config.distanceUnit
     var showRatesSheet by remember { mutableStateOf(false) }
     var showManualTripSheet by remember { mutableStateOf(false) }
+    var confirmClearTrips by remember { mutableStateOf(false) }
 
     // Savings & Efficiency Summary Hero
     Card(
@@ -660,9 +687,14 @@ private fun TripsSection(
                     "${summary.totalMiles.roundToInt()} mi"
                 }
                 TripHeroStat(distDisplay, "Logged", MaterialTheme.colorScheme.onTertiaryContainer)
+                val avgEffFormatted = summary.averageMiPerKwh?.let {
+                    val v = if (distanceUnit == DistanceUnit.KM) it * 1.60934 else it
+                    String.format(Locale.US, "%.1f", v)
+                } ?: "—"
+                val avgEffLabel = if (distanceUnit == DistanceUnit.KM) "Avg km/kWh" else "Avg mi/kWh"
                 TripHeroStat(
-                    summary.averageMiPerKwh?.let { String.format(Locale.US, "%.1f", it) } ?: "—",
-                    "Avg mi/kWh",
+                    avgEffFormatted,
+                    avgEffLabel,
                     MaterialTheme.colorScheme.onTertiaryContainer,
                 )
                 TripHeroStat(
@@ -732,13 +764,36 @@ private fun TripsSection(
             TripItemCard(trip = trip, distanceUnit = distanceUnit)
         }
         TextButton(
-            onClick = onClearTrips,
+            onClick = { confirmClearTrips = true },
             modifier = Modifier.fillMaxWidth(),
         ) {
             Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(4.dp))
             Text("Clear Trip Log")
         }
+    }
+
+    if (confirmClearTrips) {
+        AlertDialog(
+            onDismissRequest = { confirmClearTrips = false },
+            title = { Text("Clear Trip Log?") },
+            text = { Text("This permanently deletes your logged drives and savings history on this device.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClearTrips = false
+                        onClearTrips()
+                    },
+                ) {
+                    Text("Clear", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearTrips = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     if (showRatesSheet) {
@@ -810,12 +865,14 @@ private fun TripItemCard(trip: TripRecord, distanceUnit: DistanceUnit) {
             }
             Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 trip.efficiencyMiPerKwh?.let { eff ->
+                    val effVal = if (distanceUnit == DistanceUnit.KM) eff * 1.60934 else eff
+                    val effUnit = if (distanceUnit == DistanceUnit.KM) "km/kWh" else "mi/kWh"
                     Surface(
                         shape = RoundedCornerShape(100.dp),
                         color = MaterialTheme.colorScheme.primaryContainer,
                     ) {
                         Text(
-                            text = String.format(Locale.US, "%.1f mi/kWh", eff),
+                            text = String.format(Locale.US, "%.1f %s", effVal, effUnit),
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
@@ -848,19 +905,26 @@ private fun HealthAndWatchdogsSection(
     onMarkMaintenanceDone: (String, Int) -> Unit,
 ) {
     val settings = state.watchdogSettings
-    val twelveVoltAnalysis = remember(state.twelveVoltHistory, state.status?.twelveSoc, settings.twelveVoltLowThreshold) {
+    val distanceUnit = state.config.distanceUnit
+    val validCurrent12v = state.status?.twelveSoc?.takeIf { it in 1..100 }
+    val currentlyParked = state.status?.engineOn != true
+    val twelveVoltAnalysis = remember(state.twelveVoltHistory, validCurrent12v, settings.twelveVoltLowThreshold, currentlyParked) {
         EvInsightsCalculator.analyzeTwelveVoltHealth(
             samples = state.twelveVoltHistory,
-            currentPercent = state.status?.twelveSoc,
+            currentPercent = validCurrent12v,
             lowThreshold = settings.twelveVoltLowThreshold,
+            currentlyParked = currentlyParked,
         )
     }
 
-    val rawOdo = state.status?.odometer ?: state.car?.odometer ?: 0
-    val odometerMiles = if (state.config.distanceUnit == DistanceUnit.KM) {
-        (rawOdo * 0.621371).roundToInt()
-    } else {
-        rawOdo
+    // status.odometer is in config.distanceUnit; car.odometer fallback from Hyundai USA is always miles
+    val odometerMiles = when {
+        (state.status?.odometer ?: 0) > 0 -> {
+            val statusOdo = state.status!!.odometer
+            if (distanceUnit == DistanceUnit.KM) (statusOdo * 0.621371).roundToInt() else statusOdo
+        }
+        (state.car?.odometer ?: 0) > 0 -> state.car!!.odometer
+        else -> 0
     }
 
     // 12V Battery & ICCU Health Card
@@ -1024,8 +1088,13 @@ private fun HealthAndWatchdogsSection(
                     )
                 }
                 if (odometerMiles > 0) {
+                    val displayOdo = if (distanceUnit == DistanceUnit.KM) {
+                        (odometerMiles * 1.60934).roundToInt()
+                    } else {
+                        odometerMiles
+                    }
                     Text(
-                        text = "${NumberFormat.getIntegerInstance().format(odometerMiles)} mi",
+                        text = "${NumberFormat.getIntegerInstance().format(displayOdo)} ${distanceUnit.label}",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
@@ -1040,6 +1109,7 @@ private fun HealthAndWatchdogsSection(
                 MaintenanceRow(
                     item = item,
                     currentOdometerMiles = odometerMiles,
+                    distanceUnit = distanceUnit,
                     onMarkDone = { onMarkMaintenanceDone(item.id, odometerMiles) },
                 )
             }
@@ -1123,12 +1193,17 @@ private fun WatchdogToggleRow(
 private fun MaintenanceRow(
     item: MaintenanceItem,
     currentOdometerMiles: Int,
+    distanceUnit: DistanceUnit,
     onMarkDone: () -> Unit,
 ) {
     val eval = remember(item, currentOdometerMiles) {
         EvInsightsCalculator.evaluateMaintenanceItem(item, currentOdometerMiles)
     }
     val fmt = remember { NumberFormat.getIntegerInstance() }
+    fun fmtDist(miles: Int): String {
+        val converted = if (distanceUnit == DistanceUnit.KM) (miles * 1.60934).roundToInt() else miles
+        return "${fmt.format(converted)} ${distanceUnit.label}"
+    }
     val statusColor = when (eval.urgency) {
         MaintenanceUrgency.OK -> MaterialTheme.colorScheme.primary
         MaintenanceUrgency.DUE_SOON -> MaterialTheme.colorScheme.tertiary
@@ -1144,13 +1219,16 @@ private fun MaintenanceRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(item.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
                 val dueLabel = when {
-                    currentOdometerMiles <= 0 -> "Every ${fmt.format(item.intervalMiles)} mi"
-                    eval.milesRemaining <= 0 -> "Overdue by ${fmt.format(-eval.milesRemaining)} mi (due at ${fmt.format(eval.nextDueOdometer)} mi)"
-                    else -> "Due in ${fmt.format(eval.milesRemaining)} mi (at ${fmt.format(eval.nextDueOdometer)} mi)"
+                    currentOdometerMiles <= 0 -> "Every ${fmtDist(item.intervalMiles)}"
+                    eval.milesRemaining <= 0 -> "Overdue by ${fmtDist(-eval.milesRemaining)} (due at ${fmtDist(eval.nextDueOdometer)})"
+                    else -> "Due in ${fmtDist(eval.milesRemaining)} (at ${fmtDist(eval.nextDueOdometer)})"
                 }
                 Text(dueLabel, style = MaterialTheme.typography.bodySmall, color = statusColor, fontWeight = FontWeight.Medium)
             }
-            TextButton(onClick = onMarkDone) {
+            TextButton(
+                onClick = onMarkDone,
+                enabled = currentOdometerMiles > 0,
+            ) {
                 Text("Mark Done")
             }
         }
@@ -1253,7 +1331,7 @@ private fun ManualTripBottomSheet(
             Text("Log a Trip", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             OutlinedTextField(
                 value = distance,
-                onValueChange = { distance = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                onValueChange = { distance = sanitizeDecimalInput(it) },
                 label = { Text("Distance (${distanceUnit.label})") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 singleLine = true,
@@ -1300,6 +1378,21 @@ private fun ManualTripBottomSheet(
             Spacer(modifier = Modifier.height(16.dp))
         }
     }
+}
+
+private fun sanitizeDecimalInput(raw: String): String {
+    var dotSeen = false
+    val sb = StringBuilder(raw.length)
+    for (ch in raw) {
+        when {
+            ch.isDigit() -> sb.append(ch)
+            ch == '.' && !dotSeen -> {
+                dotSeen = true
+                sb.append(ch)
+            }
+        }
+    }
+    return sb.toString()
 }
 
 private fun formatTripTimestamp(epochMs: Long): String {

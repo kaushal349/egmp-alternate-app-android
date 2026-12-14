@@ -91,7 +91,8 @@ class ParkingNavigationTest {
         assertTrue(ParkingNavigationMath.matchesCarBluetoothDevice("Anything", "11:22:33:44:55:66", pinnedSettings))
         assertFalse(ParkingNavigationMath.matchesCarBluetoothDevice("IONIQ 5", "99:88:77:66:55:44", pinnedSettings))
 
-        // Disabled auto-park never matches
+        // Disabled auto-park does not match when requireAutoParkEnabled=true,
+        // but still matches car BT for watchdogs/trips when requireAutoParkEnabled=false
         assertFalse(
             ParkingNavigationMath.matchesCarBluetoothDevice(
                 "IONIQ 5",
@@ -99,6 +100,23 @@ class ParkingNavigationTest {
                 pinnedSettings.copy(autoParkEnabled = false),
             ),
         )
+        assertTrue(
+            ParkingNavigationMath.matchesCarBluetoothDevice(
+                "IONIQ 5",
+                "11:22:33:44:55:66",
+                pinnedSettings.copy(autoParkEnabled = false),
+                requireAutoParkEnabled = false,
+            ),
+        )
+
+        // Wireless Android Auto USB dongles auto-match
+        assertTrue(ParkingNavigationMath.matchesCarBluetoothDevice("AAWireless-1234", "AA:BB:CC:DD:EE:09", autoSettings))
+        assertTrue(ParkingNavigationMath.matchesCarBluetoothDevice("Carlinkit 5.0", "AA:BB:CC:DD:EE:10", autoSettings))
+
+        // Antipodal coordinates never yield NaN
+        val antipodalDist = ParkingNavigationMath.distanceMeters(0.0, 0.0, 0.0, 180.0)
+        assertFalse(antipodalDist.isNaN())
+        assertTrue(antipodalDist > 20_000_000.0)
     }
 
     @Test

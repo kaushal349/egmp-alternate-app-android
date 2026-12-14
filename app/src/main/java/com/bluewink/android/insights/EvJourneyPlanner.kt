@@ -170,12 +170,17 @@ object EvJourneyPlanner {
             }
 
             // Drive until hitting the arrival buffer, then stop to charge
-            val legMiles = safeRangeMiles.coerceAtLeast(1.0)
+            val legMiles = min(safeRangeMiles.coerceAtLeast(1.0), remainingMiles)
             milesCovered += legMiles
-            val arriveSoc = buffer
             val remainingAfterStop = (distance - milesCovered).coerceAtLeast(0.0)
+            if (remainingAfterStop <= 0.5) {
+                soc = (soc - (legMiles / milesPerSocPercent)).coerceAtLeast(0.0)
+                milesCovered = distance
+                break
+            }
+            val arriveSoc = buffer
 
-            // On the final stop, only charge as much as needed (+5% headroom) so you get back on the road faster
+            // On the final stop, only charge as much as needed (+3% headroom) so you get back on the road faster
             val socNeededForRest = buffer + (remainingAfterStop / milesPerSocPercent) + 3.0
             val departSoc = if (socNeededForRest <= maxChargeTarget) {
                 socNeededForRest.coerceIn(arriveSoc + 10.0, maxChargeTarget)
@@ -200,6 +205,11 @@ object EvJourneyPlanner {
             soc = departSoc
         }
 
+        val feasible = milesCovered >= distance - 1.0
+        if (!feasible && warning == null) {
+            warning = "Trip exceeds the $maxStopsGuard-stop planner limit. Split into shorter legs."
+        }
+
         val totalChargeMinutes = stops.sumOf { it.chargeMinutes }
         return JourneyPlanResult(
             tripDistanceMiles = distance,
@@ -209,7 +219,7 @@ object EvJourneyPlanner {
             totalMinutes = driveMinutes + totalChargeMinutes,
             arrivalSocPercent = soc.roundToInt().coerceIn(0, 100),
             stops = stops,
-            isFeasible = milesCovered >= distance - 1.0,
+            isFeasible = feasible,
             warningMessage = warning,
         )
     }

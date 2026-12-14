@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -51,6 +53,7 @@ import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.TrackChanges
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -78,18 +81,22 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -100,6 +107,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.PairedBluetoothDevice
 import com.bluewink.android.model.ParkedSpot
@@ -109,7 +119,9 @@ import com.bluewink.android.parking.LiveNavigationTelemetry
 import com.bluewink.android.parking.OfflineLocationCompassTracker
 import com.bluewink.android.parking.ParkingNavigationMath
 import com.bluewink.android.viewmodel.CarUiState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -155,8 +167,9 @@ fun ParkingScreen(
     var showTimerSheet by remember { mutableStateOf(false) }
     var showFullPhoto by remember { mutableStateOf(false) }
     var showHistoryExpanded by remember { mutableStateOf(false) }
-    var pendingPhotoPath by remember { mutableStateOf<String?>(null) }
-    var saveAfterPermGrant by remember { mutableStateOf(false) }
+    var confirmClearHistory by remember { mutableStateOf(false) }
+    var pendingPhotoPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var saveAfterPermGrant by rememberSaveable { mutableStateOf(false) }
 
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.activeParkedSpot?.id, state.activeParkedSpot?.timerEndAtMs) {
@@ -186,16 +199,32 @@ fun ParkingScreen(
         refreshPermissionsAndDevices()
     }
 
-    // Start offline GPS + compass only while a parked spot is active and permission is granted
+    // Start offline GPS + compass ONLY when foregrounded (ON_START..ON_STOP) with an active spot & permission
     val activeSpot = state.activeParkedSpot
-    DisposableEffect(activeSpot?.id, hasLocationPerm) {
-        if (activeSpot != null && hasLocationPerm) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, activeSpot?.id, hasLocationPerm) {
+        val shouldTrack = activeSpot != null && hasLocationPerm
+        if (shouldTrack && lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
             tracker.clearBreadcrumbs()
             tracker.start()
         } else {
             tracker.stop()
         }
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> refreshPermissionsAndDevices()
+                Lifecycle.Event.ON_START -> {
+                    if (activeSpot != null && BluetoothParkingHelper.hasAnyLocationPermission(context)) {
+                        tracker.start()
+                    }
+                }
+                Lifecycle.Event.ON_STOP -> tracker.stop()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             tracker.stop()
         }
     }
@@ -344,7 +373,7 @@ fun ParkingScreen(
                 expanded = showHistoryExpanded,
                 onToggleExpanded = { showHistoryExpanded = !showHistoryExpanded },
                 onNavigateToSpot = onRestoreHistorySpot,
-                onClearHistory = onClearHistory,
+                onClearHistory = { confirmClearHistory = true },
             )
         }
 
@@ -380,11 +409,34 @@ fun ParkingScreen(
 
     if (showTimerSheet && activeSpot != null) {
         ParkingTimerBottomSheet(
-            hasActiveTimer = activeSpot.timerEndAtMs != null && activeSpot.timerEndAtMs > nowMs,
+            hasActiveTimer = activeSpot.timerEndAtMs != null,
             onDismiss = { showTimerSheet = false },
             onSelectMinutes = { mins ->
                 onSetTimer(mins)
                 showTimerSheet = false
+            },
+        )
+    }
+
+    if (confirmClearHistory) {
+        AlertDialog(
+            onDismissRequest = { confirmClearHistory = false },
+            title = { Text("Clear Parking History?") },
+            text = { Text("This removes your saved recent parking spots and their photos from this device.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmClearHistory = false
+                        onClearHistory()
+                    },
+                ) {
+                    Text("Clear", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearHistory = false }) {
+                    Text("Cancel")
+                }
             },
         )
     }
@@ -877,10 +929,12 @@ private fun ActiveParkedSpotSection(
                 )
             }
 
-            // Photo thumbnail (only if captured)
+            // Photo thumbnail (decoded off main thread with EXIF orientation applied)
             spot.photoPath?.let { path ->
-                val thumbnail = remember(path) { decodeSampledBitmap(path, maxDimensionPx = 640) }
-                if (thumbnail != null) {
+                val thumbnail by produceState<Bitmap?>(initialValue = null, key1 = path) {
+                    value = withContext(Dispatchers.IO) { decodeSampledBitmap(path, maxDimensionPx = 640) }
+                }
+                thumbnail?.let { bmp ->
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -889,7 +943,7 @@ private fun ActiveParkedSpotSection(
                             .clickable(onClick = onViewPhoto),
                     ) {
                         Image(
-                            bitmap = thumbnail.asImageBitmap(),
+                            bitmap = bmp.asImageBitmap(),
                             contentDescription = "Parking spot photo",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
@@ -1143,23 +1197,28 @@ private fun OfflineBreadcrumbRadar(
                     )
                 }
 
-                // Draw walking breadcrumb trail
+                // Draw walking breadcrumb trail clipped strictly inside radar circle
                 if (telemetry.breadcrumbs.size >= 2) {
-                    val trailPath = Path()
-                    telemetry.breadcrumbs.forEachIndexed { idx, (lat, lon) ->
-                        val (e, n) = ParkingNavigationMath.projectRelativeMeters(userLat, userLon, lat, lon)
-                        val pt = worldToRadar(e, n)
-                        if (idx == 0) trailPath.moveTo(pt.x, pt.y) else trailPath.lineTo(pt.x, pt.y)
+                    val radarClip = Path().apply {
+                        addOval(Rect(center = center, radius = radius))
                     }
-                    drawPath(
-                        path = trailPath,
-                        color = accentColor.copy(alpha = 0.45f),
-                        style = Stroke(
-                            width = 3.dp.toPx(),
-                            cap = StrokeCap.Round,
-                            join = StrokeJoin.Round,
-                        ),
-                    )
+                    clipPath(radarClip) {
+                        val trailPath = Path()
+                        telemetry.breadcrumbs.forEachIndexed { idx, (lat, lon) ->
+                            val (e, n) = ParkingNavigationMath.projectRelativeMeters(userLat, userLon, lat, lon)
+                            val pt = worldToRadar(e, n)
+                            if (idx == 0) trailPath.moveTo(pt.x, pt.y) else trailPath.lineTo(pt.x, pt.y)
+                        }
+                        drawPath(
+                            path = trailPath,
+                            color = accentColor.copy(alpha = 0.45f),
+                            style = Stroke(
+                                width = 3.dp.toPx(),
+                                cap = StrokeCap.Round,
+                                join = StrokeJoin.Round,
+                            ),
+                        )
+                    }
                 }
 
                 // Direct guide line from user to car
@@ -1728,13 +1787,15 @@ private fun ParkingPhotoFullDialog(
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val bitmap = remember(photoPath) { decodeSampledBitmap(photoPath, maxDimensionPx = 1600) }
+    val bitmap by produceState<Bitmap?>(initialValue = null, key1 = photoPath) {
+        value = withContext(Dispatchers.IO) { decodeSampledBitmap(photoPath, maxDimensionPx = 1600) }
+    }
     Dialog(onDismissRequest = onDismiss) {
         Card(shape = RoundedCornerShape(24.dp)) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (bitmap != null) {
+                bitmap?.let { bmp ->
                     Image(
-                        bitmap = bitmap.asImageBitmap(),
+                        bitmap = bmp.asImageBitmap(),
                         contentDescription = "Parking spot photo",
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
@@ -1796,8 +1857,28 @@ private fun decodeSampledBitmap(path: String, maxDimensionPx: Int): Bitmap? {
             sampleSize *= 2
         }
         val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        BitmapFactory.decodeFile(path, opts)
+        val decoded = BitmapFactory.decodeFile(path, opts) ?: return null
+        applyExifOrientation(decoded, path)
     }.getOrNull()
+}
+
+private fun applyExifOrientation(bitmap: Bitmap, path: String): Bitmap {
+    val orientation = runCatching {
+        ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        else -> return bitmap
+    }
+    return runCatching {
+        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    }.getOrDefault(bitmap)
 }
 
 private fun formatElapsedTime(parkedAtMs: Long, nowMs: Long): String {

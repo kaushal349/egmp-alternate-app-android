@@ -12,6 +12,7 @@ import com.bluewink.android.model.AppTheme
 import com.bluewink.android.model.BluelinkCar
 import com.bluewink.android.model.BluelinkStatus
 import com.bluewink.android.model.CarOption
+import com.bluewink.android.model.ChargeAlertState
 import com.bluewink.android.model.ChargeLimit
 import com.bluewink.android.model.ClimateRequest
 import com.bluewink.android.model.ClimateSettings
@@ -73,7 +74,7 @@ data class CommandFeedback(
 )
 
 class CarViewModel(application: Application) : AndroidViewModel(application) {
-    private val storage = BluewinkStorage(AndroidEncryptedStore(application))
+    private val storage = BluewinkStorage.getInstance(application)
     private var client: BluelinkClient? = null
 
     private val _uiState = MutableStateFlow(CarUiState())
@@ -303,6 +304,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         ParkingTimerScheduler.cancel(app)
         ParkingNotificationHelper.cancelParkedNotification(app)
         WatchdogScheduler.cancelChargingMonitor(app)
+        WatchdogScheduler.cancelPostParkCheck(app)
+        runCatching { File(app.filesDir, "parking_photos").deleteRecursively() }
         storage.clearAll()
         client = null
         val fresh = AppConfig()
@@ -467,12 +470,18 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun restoreSpotFromHistory(spot: ParkedSpot) {
+        val app = getApplication<Application>()
         val current = _uiState.value.activeParkedSpot
         val historyWithoutTarget = storage.loadParkingHistory().filterNot { it.id == spot.id }
         val updatedHistory = if (current != null) {
             (listOf(current) + historyWithoutTarget).take(15)
         } else {
             historyWithoutTarget
+        }
+        ParkingTimerScheduler.cancel(app)
+        val restoredEnd = spot.timerEndAtMs
+        if (restoredEnd != null && restoredEnd > System.currentTimeMillis()) {
+            ParkingTimerScheduler.schedule(app, restoredEnd)
         }
         storage.saveParkingHistory(updatedHistory)
         storage.saveActiveParkedSpot(spot)
@@ -562,8 +571,26 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         if (!isDemo) {
             val watchdog = _uiState.value.watchdogSettings
             val app = getApplication<Application>()
-            if (status.isCharging && (watchdog.chargeTargetAlertEnabled || watchdog.chargeFaultAlertEnabled)) {
-                WatchdogScheduler.scheduleChargingMonitor(app, delayMinutes = 10L)
+            val prevCharge = storage.loadChargeAlertState()
+            if (!status.isPluggedIn && !status.isCharging) {
+                if (prevCharge.lastWasCharging || prevCharge.targetAlertSentForSession || prevCharge.faultAlertSentForSession) {
+                    storage.saveChargeAlertState(ChargeAlertState(lastSoc = status.soc))
+                }
+                WatchdogScheduler.cancelChargingMonitor(app)
+            } else if (status.isCharging) {
+                val isNewSession = status.soc < (prevCharge.lastSoc - 3.0) ||
+                    (prevCharge.targetAlertSentForSession && status.soc < (watchdog.chargeTargetPercent - 5).toDouble())
+                storage.saveChargeAlertState(
+                    prevCharge.copy(
+                        lastWasCharging = true,
+                        lastSoc = status.soc,
+                        targetAlertSentForSession = if (isNewSession) false else prevCharge.targetAlertSentForSession,
+                        faultAlertSentForSession = if (isNewSession) false else prevCharge.faultAlertSentForSession,
+                    ),
+                )
+                if (watchdog.chargeTargetAlertEnabled || watchdog.chargeFaultAlertEnabled) {
+                    WatchdogScheduler.scheduleChargingMonitor(app, delayMinutes = 10L, fromSelf = false)
+                }
             }
         }
     }

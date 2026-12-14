@@ -56,7 +56,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleTabIntent(intent)
+        if (savedInstanceState == null) {
+            handleTabIntent(intent)
+        }
         enableEdgeToEdge()
         setContent {
             BluewinkApp(
@@ -75,6 +77,7 @@ class MainActivity : ComponentActivity() {
         val tab = intent?.getStringExtra(ParkingNotificationHelper.EXTRA_OPEN_TAB)
         if (!tab.isNullOrBlank()) {
             pendingTab.value = tab
+            intent.removeExtra(ParkingNotificationHelper.EXTRA_OPEN_TAB)
         }
     }
 }
