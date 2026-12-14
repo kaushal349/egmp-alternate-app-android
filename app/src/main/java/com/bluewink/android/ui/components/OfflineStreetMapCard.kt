@@ -51,7 +51,6 @@ import com.bluewink.android.model.DarkModePreference
 import com.bluewink.android.model.ParkedSpot
 import com.bluewink.android.parking.ParkingNavigationMath
 import org.osmdroid.config.Configuration
-import org.osmdroid.tileprovider.cachemanager.CacheManager
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
@@ -61,14 +60,11 @@ import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
 import java.io.File
-import java.util.Collections
 import kotlin.math.max
 import kotlin.math.min
 
-private val precachedSpotIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
-
 /**
- * 100% free OpenStreetMap embedded walking map (osmdroid) with automatic offline tile caching.
+ * 100% free OpenStreetMap embedded walking map (osmdroid) with automatic on-disk tile caching.
  * Takes only userLat/userLon (not compass ticks) and reuses overlays/drawables in-place so
  * compass updates at 20 Hz never trigger bitmap allocations or map redraw thrash.
  */
@@ -153,30 +149,9 @@ fun OfflineStreetMapCard(
         MapOverlayHolder(view, routeLine, userMarker, carMarker)
     }
 
-    // Lifecycle & CacheManager task cancellation (cancel BEFORE onDetach so SQLite stays healthy)
-    DisposableEffect(lifecycleOwner, mapHolder, spot.id) {
-        var cacheTask: CacheManager.CacheManagerTask? = null
-        if (precachedSpotIds.add(spot.id)) {
-            runCatching {
-                val delta = 0.0040 // ~450m radius around parked spot
-                val north = (spot.latitude + delta).coerceIn(-85.05, 85.05)
-                val south = (spot.latitude - delta).coerceIn(-85.05, 85.05)
-                val east = (spot.longitude + delta).coerceIn(-180.0, 180.0)
-                val west = (spot.longitude - delta).coerceIn(-180.0, 180.0)
-                if (north > south && east > west) {
-                    val box = BoundingBox(north, east, south, west)
-                    // Must be invoked on Main thread (osmdroid AsyncTask executes downloads in background)
-                    cacheTask = CacheManager(mapHolder.mapView).downloadAreaAsyncNoUI(
-                        appContext,
-                        box,
-                        15,
-                        17,
-                        null,
-                    )
-                }
-            }
-        }
-
+    // Lifecycle resume/pause tied to lifecycleOwner (osmdroid automatically caches viewed tiles on disk;
+    // never call CacheManager bulk download on MAPNIK as TileSourcePolicy forbids bulk download and crashes AsyncTask)
+    DisposableEffect(lifecycleOwner, mapHolder) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> mapHolder.mapView.onResume()
@@ -187,8 +162,13 @@ fun OfflineStreetMapCard(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            runCatching { cacheTask?.cancel(true) }
             runCatching { mapHolder.mapView.onPause() }
+        }
+    }
+
+    // Detach ONLY when mapHolder leaves composition (never on spot.id change)
+    DisposableEffect(mapHolder) {
+        onDispose {
             runCatching { mapHolder.mapView.onDetach() }
         }
     }
