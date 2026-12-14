@@ -1,15 +1,27 @@
 package com.bluewink.android.insights
 
+import com.bluewink.android.model.TempUnit
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-enum class WeatherCondition(val label: String, val detail: String, val multiplier: Double) {
-    MILD("Mild", "60–75°F", 1.00),
-    HOT("Hot", "90°F+ AC", 0.93),
-    COLD("Cold", "35–50°F", 0.85),
-    FREEZING("Freezing", "< 32°F", 0.72),
+enum class WeatherCondition(
+    val label: String,
+    val detailFahrenheit: String,
+    val detailCelsius: String,
+    val multiplier: Double,
+) {
+    MILD("Mild", "60–75°F", "15–24°C", 1.00),
+    HOT("Hot", "90°F+ AC", "32°C+ AC", 0.93),
+    COLD("Cold", "35–50°F", "2–10°C", 0.85),
+    FREEZING("Freezing", "< 32°F", "< 0°C", 0.72),
+    ;
+
+    val detail: String get() = detailFahrenheit
+
+    fun detailFor(tempUnit: TempUnit): String =
+        if (tempUnit == TempUnit.C) detailCelsius else detailFahrenheit
 }
 
 enum class CruisingSpeed(val label: String, val mph: Int, val baseMiPerKwh: Double) {

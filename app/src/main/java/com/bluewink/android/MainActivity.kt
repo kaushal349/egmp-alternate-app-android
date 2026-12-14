@@ -230,7 +230,7 @@ fun BluewinkApp(
             composable(NavTab.STATUS.route) {
                 StatusScreen(
                     state = state,
-                    onRefresh = { viewModel.refreshStatus(forceWake = false) },
+                    onRefresh = { viewModel.refreshStatus(forceWake = true, includeLocation = true, fromPullToRefresh = true) },
                     onWakeVehicle = { viewModel.refreshStatus(forceWake = true, includeLocation = true) },
                     onOpenSettings = { navigateTo(NavTab.SETTINGS) },
                     onOpenParking = { navigateTo(NavTab.PARKING) },
@@ -261,6 +261,15 @@ fun BluewinkApp(
                     onMarkMaintenanceDone = { id, odo -> viewModel.markMaintenanceCompleted(id, odo) },
                     onAddManualTrip = { dist, startSoc, endSoc -> viewModel.addManualTrip(dist, startSoc, endSoc) },
                     onClearTrips = { viewModel.clearTripHistory() },
+                    onSearchOrigin = { viewModel.searchOriginPlaces(it) },
+                    onSearchDestination = { viewModel.searchDestinationPlaces(it) },
+                    onClearOriginSuggestions = { viewModel.clearOriginSuggestions() },
+                    onClearDestinationSuggestions = { viewModel.clearDestinationSuggestions() },
+                    onUseCurrentLocationOrigin = { viewModel.useCurrentLocationAsOrigin() },
+                    onPlanAbrpRoute = { selOrigin, originQ, selDest, destQ, soc, buf, chargeTo, spd, wth, tier, net ->
+                        viewModel.planAbrpRoute(selOrigin, originQ, selDest, destQ, soc, buf, chargeTo, spd, wth, tier, net)
+                    },
+                    onClearRoutePlan = { viewModel.clearRoutePlan() },
                 )
             }
             composable(NavTab.COMMANDS.route) {

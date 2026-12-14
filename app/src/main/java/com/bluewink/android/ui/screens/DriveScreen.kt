@@ -35,13 +35,18 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.EvStation
 import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.HealthAndSafety
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.MyLocation
+import androidx.compose.material.icons.rounded.Navigation
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Savings
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Timeline
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -49,6 +54,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
@@ -97,13 +103,18 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.bluewink.android.insights.AbrpRoutePlan
+import com.bluewink.android.insights.ChargerNetworkFilter
 import com.bluewink.android.insights.ChargerSpeedTier
 import com.bluewink.android.insights.CruisingSpeed
 import com.bluewink.android.insights.EvInsightsCalculator
 import com.bluewink.android.insights.EvJourneyPlanner
 import com.bluewink.android.insights.MaintenanceUrgency
+import com.bluewink.android.insights.PlaceSuggestion
+import com.bluewink.android.insights.RealChargingStop
 import com.bluewink.android.insights.TwelveVoltHealthStatus
 import com.bluewink.android.insights.WeatherCondition
+import com.bluewink.android.ui.components.RoutePlannerMapCard
 import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.MaintenanceItem
 import com.bluewink.android.model.TempUnit
@@ -138,6 +149,25 @@ fun DriveScreen(
     onMarkMaintenanceDone: (String, Int) -> Unit,
     onAddManualTrip: (Double, Double?, Double?) -> Unit,
     onClearTrips: () -> Unit,
+    onSearchOrigin: (String) -> Unit = {},
+    onSearchDestination: (String) -> Unit = {},
+    onClearOriginSuggestions: () -> Unit = {},
+    onClearDestinationSuggestions: () -> Unit = {},
+    onUseCurrentLocationOrigin: () -> Unit = {},
+    onPlanAbrpRoute: (
+        selectedOrigin: PlaceSuggestion?,
+        originQuery: String,
+        selectedDestination: PlaceSuggestion?,
+        destinationQuery: String,
+        startSocPercent: Double,
+        arrivalBufferPercent: Int,
+        chargeToPercent: Int,
+        speed: CruisingSpeed,
+        weather: WeatherCondition,
+        chargerTier: ChargerSpeedTier,
+        networkFilter: ChargerNetworkFilter,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
+    onClearRoutePlan: () -> Unit = {},
 ) {
     var selectedSectionIndex by rememberSaveable { mutableIntStateOf(0) }
     val selectedSection = DriveSection.entries.getOrElse(selectedSectionIndex) { DriveSection.PLANNER }
@@ -208,7 +238,16 @@ fun DriveScreen(
         }
 
         when (selectedSection) {
-            DriveSection.PLANNER -> JourneyPlannerSection(state = state)
+            DriveSection.PLANNER -> JourneyPlannerSection(
+                state = state,
+                onSearchOrigin = onSearchOrigin,
+                onSearchDestination = onSearchDestination,
+                onClearOriginSuggestions = onClearOriginSuggestions,
+                onClearDestinationSuggestions = onClearDestinationSuggestions,
+                onUseCurrentLocationOrigin = onUseCurrentLocationOrigin,
+                onPlanAbrpRoute = onPlanAbrpRoute,
+                onClearRoutePlan = onClearRoutePlan,
+            )
             DriveSection.TRIPS -> TripsSection(
                 state = state,
                 onUpdateWatchdogSettings = onUpdateWatchdogSettings,
@@ -227,12 +266,33 @@ fun DriveScreen(
 }
 
 // ============================================================================
-// 1. REAL-WORLD RANGE & CHARGING STOP JOURNEY PLANNER (100% OFFLINE)
+// 1. ABRP-STYLE FREE EV ROUTE PLANNER + REAL-WORLD RANGE & OFFLINE FALLBACK
 // ============================================================================
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun JourneyPlannerSection(state: CarUiState) {
+private fun JourneyPlannerSection(
+    state: CarUiState,
+    onSearchOrigin: (String) -> Unit,
+    onSearchDestination: (String) -> Unit,
+    onClearOriginSuggestions: () -> Unit,
+    onClearDestinationSuggestions: () -> Unit,
+    onUseCurrentLocationOrigin: () -> Unit,
+    onPlanAbrpRoute: (
+        selectedOrigin: PlaceSuggestion?,
+        originQuery: String,
+        selectedDestination: PlaceSuggestion?,
+        destinationQuery: String,
+        startSocPercent: Double,
+        arrivalBufferPercent: Int,
+        chargeToPercent: Int,
+        speed: CruisingSpeed,
+        weather: WeatherCondition,
+        chargerTier: ChargerSpeedTier,
+        networkFilter: ChargerNetworkFilter,
+    ) -> Unit,
+    onClearRoutePlan: () -> Unit,
+) {
     val context = LocalContext.current
     val liveSoc = state.status?.soc?.roundToInt()?.coerceIn(5, 100)
     val distanceUnit = state.config.distanceUnit
@@ -250,9 +310,25 @@ private fun JourneyPlannerSection(state: CarUiState) {
     var speed by remember { mutableStateOf(CruisingSpeed.HIGHWAY_70) }
     var weather by remember { mutableStateOf(WeatherCondition.MILD) }
     var chargerTier by remember { mutableStateOf(ChargerSpeedTier.FAST_800V) }
+    var networkFilter by remember { mutableStateOf(ChargerNetworkFilter.ANY_FAST) }
     var arrivalBuffer by remember { mutableIntStateOf(15) }
     var chargeToPercent by remember { mutableIntStateOf(80) }
-    var tripDistanceInput by remember { mutableStateOf("280") }
+
+    // ABRP From / To state
+    var originQuery by rememberSaveable { mutableStateOf("Current GPS Location") }
+    var selectedOrigin by remember { mutableStateOf<PlaceSuggestion?>(null) }
+    var destinationQuery by rememberSaveable { mutableStateOf("") }
+    var selectedDestination by remember { mutableStateOf<PlaceSuggestion?>(null) }
+    var showOfflineDistanceMode by rememberSaveable { mutableStateOf(false) }
+    var tripDistanceInput by rememberSaveable { mutableStateOf("280") }
+
+    // Sync resolved GPS origin when user taps "Current GPS"
+    LaunchedEffect(state.resolvedCurrentOrigin) {
+        state.resolvedCurrentOrigin?.let { loc ->
+            selectedOrigin = loc
+            originQuery = loc.displayName
+        }
+    }
 
     val rangeEstimate = remember(startSoc, batteryKwh, speed, weather, arrivalBuffer) {
         EvJourneyPlanner.estimateRealWorldRange(
@@ -264,26 +340,6 @@ private fun JourneyPlannerSection(state: CarUiState) {
         )
     }
 
-    val enteredDistance = tripDistanceInput.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
-    val tripMiles = if (distanceUnit == DistanceUnit.KM) enteredDistance * 0.621371 else enteredDistance
-
-    val journeyPlan = remember(tripMiles, startSoc, arrivalBuffer, chargeToPercent, batteryKwh, speed, weather, chargerTier) {
-        if (tripMiles >= 5.0) {
-            EvJourneyPlanner.planJourney(
-                tripDistanceMiles = tripMiles,
-                currentSocPercent = startSoc.toDouble(),
-                arrivalBufferPercent = arrivalBuffer,
-                chargeToPercent = chargeToPercent,
-                batteryCapacityKwh = batteryKwh,
-                speed = speed,
-                weather = weather,
-                chargerTier = chargerTier,
-            )
-        } else {
-            null
-        }
-    }
-
     fun formatDist(miles: Int): String {
         return if (distanceUnit == DistanceUnit.KM) {
             "${(miles * 1.60934).roundToInt()} km"
@@ -292,101 +348,189 @@ private fun JourneyPlannerSection(state: CarUiState) {
         }
     }
 
-    // Real-World Range Gradient Hero Card
-    val plannerGradStart = MaterialTheme.colorScheme.primaryContainer
-    val plannerGradEnd = MaterialTheme.colorScheme.secondaryContainer
+    fun formatDetour(miles: Double): String {
+        val value = if (distanceUnit == DistanceUnit.KM) miles * 1.60934 else miles
+        val unit = if (distanceUnit == DistanceUnit.KM) "km" else "mi"
+        return String.format(Locale.US, "%.1f %s off route", value, unit)
+    }
+
+    // 1. ABRP-Style Route Search Card (Primary Experience)
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(28.dp),
-        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f)),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Brush.linearGradient(listOf(plannerGradStart, plannerGradEnd)))
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "Real-World Highway Range",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-                Surface(
-                    shape = RoundedCornerShape(100.dp),
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.12f),
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    val effValue = if (distanceUnit == DistanceUnit.KM) {
-                        rangeEstimate.effectiveMiPerKwh * 1.60934
-                    } else {
-                        rangeEstimate.effectiveMiPerKwh
+                    Icon(Icons.Rounded.Route, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Column {
+                        Text(
+                            text = "EV Route Planner",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Real highways & DC fast chargers • 100% Free",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    val effUnit = if (distanceUnit == DistanceUnit.KM) "km/kWh" else "mi/kWh"
-                    Text(
-                        text = "${String.format(Locale.US, "%.1f", effValue)} $effUnit",
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
+                }
+                if (state.routePlan != null) {
+                    TextButton(onClick = onClearRoutePlan) {
+                        Text("Clear")
+                    }
                 }
             }
 
-            Row(
+            // Origin Field + 1-Tap GPS + Swap
+            OutlinedTextField(
+                value = originQuery,
+                onValueChange = { text ->
+                    originQuery = text
+                    selectedOrigin = null
+                    onSearchOrigin(text)
+                },
+                label = { Text("From (Start)") },
+                placeholder = { Text("Current GPS Location or city") },
+                singleLine = true,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.MyLocation,
+                        contentDescription = null,
+                        tint = Color(0xFF00B87C),
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (state.isLocatingOrigin) {
+                            CircularProgressIndicator(
+                                modifier = Modifier
+                                    .padding(end = 8.dp)
+                                    .size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            IconButton(onClick = onUseCurrentLocationOrigin) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MyLocation,
+                                    contentDescription = "Use current GPS",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        if (originQuery.isNotBlank()) {
+                            IconButton(onClick = {
+                                originQuery = ""
+                                selectedOrigin = null
+                                onClearOriginSuggestions()
+                            }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear origin", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                Column {
-                    Text(
-                        text = formatDist(rangeEstimate.safeRangeToBufferMiles),
-                        fontSize = 42.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                    Text(
-                        text = "Safe range (leaves $arrivalBuffer% buffer)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
-                    )
-                }
-                Column(horizontalAlignment = Alignment.End) {
-                    Text(
-                        text = formatDist(rangeEstimate.currentRangeToZeroMiles),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    )
-                    Text(
-                        text = "To 0% empty",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f),
-                    )
-                }
+            )
+
+            // Origin Autocomplete Dropdown
+            if (state.originSuggestions.isNotEmpty()) {
+                PlaceSuggestionsCard(
+                    suggestions = state.originSuggestions,
+                    onSelect = { place ->
+                        selectedOrigin = place
+                        originQuery = if (place.subtitle.isNotBlank()) "${place.displayName}, ${place.subtitle}" else place.displayName
+                        onClearOriginSuggestions()
+                    },
+                )
             }
 
-            // Starting Battery % Slider (pre-filled from live Bluelink)
+            // Destination Field + Swap button
+            OutlinedTextField(
+                value = destinationQuery,
+                onValueChange = { text ->
+                    destinationQuery = text
+                    selectedDestination = null
+                    onSearchDestination(text)
+                },
+                label = { Text("To (Destination)") },
+                placeholder = { Text("Search city, national park, or address…") },
+                singleLine = true,
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.LocationOn,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = {
+                            val tmpQ = originQuery
+                            val tmpP = selectedOrigin
+                            originQuery = destinationQuery
+                            selectedOrigin = selectedDestination
+                            destinationQuery = tmpQ
+                            selectedDestination = tmpP
+                            onClearOriginSuggestions()
+                            onClearDestinationSuggestions()
+                        }) {
+                            Icon(Icons.Rounded.SwapVert, contentDescription = "Swap start & destination", modifier = Modifier.size(18.dp))
+                        }
+                        if (destinationQuery.isNotBlank()) {
+                            IconButton(onClick = {
+                                destinationQuery = ""
+                                selectedDestination = null
+                                onClearDestinationSuggestions()
+                            }) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Clear destination", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            // Destination Autocomplete Dropdown
+            if (state.destinationSuggestions.isNotEmpty()) {
+                PlaceSuggestionsCard(
+                    suggestions = state.destinationSuggestions,
+                    onSelect = { place ->
+                        selectedDestination = place
+                        destinationQuery = if (place.subtitle.isNotBlank()) "${place.displayName}, ${place.subtitle}" else place.displayName
+                        onClearDestinationSuggestions()
+                    },
+                )
+            }
+
+            // Compact Starting SoC Slider + Preferred Network Filter
             Column {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = if (liveSoc != null && !hasEditedSoc) "Starting battery (live)" else "Starting battery",
+                        text = if (liveSoc != null && !hasEditedSoc) "Starting battery (live Bluelink)" else "Starting battery",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "${startSoc.roundToInt()}%",
+                        text = "${startSoc.roundToInt()}% • ${formatDist(rangeEstimate.safeRangeToBufferMiles)} safe",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = MaterialTheme.colorScheme.primary,
                     )
                 }
                 Slider(
@@ -398,17 +542,137 @@ private fun JourneyPlannerSection(state: CarUiState) {
                     valueRange = 5f..100f,
                 )
             }
+
+            Text("Preferred Charger Network", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                ChargerNetworkFilter.entries.forEach { net ->
+                    FilterChip(
+                        selected = networkFilter == net,
+                        onClick = {
+                            networkFilter = net
+                            if (net == ChargerNetworkFilter.TESLA) {
+                                chargerTier = ChargerSpeedTier.TESLA_400V
+                            } else if (net == ChargerNetworkFilter.ELECTRIFY_AMERICA) {
+                                chargerTier = ChargerSpeedTier.FAST_800V
+                            }
+                        },
+                        label = { Text(net.label) },
+                    )
+                }
+            }
+
+            state.routePlanError?.let { err ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = err,
+                        modifier = Modifier.padding(10.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+            }
+
+            Button(
+                onClick = {
+                    onPlanAbrpRoute(
+                        selectedOrigin,
+                        originQuery,
+                        selectedDestination,
+                        destinationQuery,
+                        startSoc.toDouble(),
+                        arrivalBuffer,
+                        chargeToPercent,
+                        speed,
+                        weather,
+                        chargerTier,
+                        networkFilter,
+                    )
+                },
+                enabled = !state.isPlanningRoute && destinationQuery.trim().length >= 2,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+                shape = RoundedCornerShape(100.dp),
+            ) {
+                if (state.isPlanningRoute) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Finding highway route & DC chargers…", fontWeight = FontWeight.SemiBold)
+                } else {
+                    Icon(Icons.Rounded.Navigation, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Plan EV Route & Chargers", fontWeight = FontWeight.Bold)
+                }
+            }
         }
     }
 
-    // Driving Conditions Card (Simple 1-Tap Chips)
+    // 2. ABRP Planned Route Results (Interactive Map + Summary + Real Charger Stop Timeline)
+    state.routePlan?.let { plan ->
+        AbrpRouteResultSection(
+            plan = plan,
+            darkMode = state.config.darkMode,
+            formatDist = ::formatDist,
+            formatDetour = ::formatDetour,
+            onOpenFullRouteMaps = {
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(plan.googleMapsMultiStopUrl)))
+                }
+            },
+            onNavigateToStop = { stop ->
+                val uri = if (stop.isEstimatedZone) {
+                    Uri.parse("geo:${stop.latitude},${stop.longitude}?q=DC+fast+EV+charger")
+                } else {
+                    val encoded = Uri.encode("${stop.stationName} ${stop.network}".trim())
+                    Uri.parse("geo:${stop.latitude},${stop.longitude}?q=${stop.latitude},${stop.longitude}($encoded)")
+                }
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+            },
+        )
+    }
+
+    // 3. Driving Conditions & Battery Targets Card (Speed + Weather in selected °C/°F + Buffer/Target)
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)),
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Speed", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Driving Conditions & Targets", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                val effValue = if (distanceUnit == DistanceUnit.KM) {
+                    rangeEstimate.effectiveMiPerKwh * 1.60934
+                } else {
+                    rangeEstimate.effectiveMiPerKwh
+                }
+                val effUnit = if (distanceUnit == DistanceUnit.KM) "km/kWh" else "mi/kWh"
+                Surface(
+                    shape = RoundedCornerShape(100.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                ) {
+                    Text(
+                        text = "${String.format(Locale.US, "%.1f", effValue)} $effUnit",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+
+            Text("Speed", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 CruisingSpeed.entries.forEach { option ->
                     val speedText = if (distanceUnit == DistanceUnit.KM) {
@@ -424,248 +688,435 @@ private fun JourneyPlannerSection(state: CarUiState) {
                 }
             }
 
-            Text("Weather", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = "Weather (${tempUnit.symbol})",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 WeatherCondition.entries.forEach { option ->
-                    val detailText = if (tempUnit == TempUnit.C) {
-                        when (option) {
-                            WeatherCondition.MILD -> "15–24°C"
-                            WeatherCondition.HOT -> "32°C+ AC"
-                            WeatherCondition.COLD -> "2–10°C"
-                            WeatherCondition.FREEZING -> "< 0°C"
-                        }
-                    } else {
-                        option.detail
-                    }
                     FilterChip(
                         selected = weather == option,
                         onClick = { weather = option },
-                        label = { Text("${option.label} ($detailText)") },
+                        label = { Text("${option.label} (${option.detailFor(tempUnit)})") },
                     )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Arrival Buffer", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(10, 15, 20).forEach { buf ->
+                            FilterChip(
+                                selected = arrivalBuffer == buf,
+                                onClick = { arrivalBuffer = buf },
+                                label = { Text("≥$buf%") },
+                            )
+                        }
+                    }
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Charge Stops To", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(80, 90).forEach { target ->
+                            FilterChip(
+                                selected = chargeToPercent == target,
+                                onClick = { chargeToPercent = target },
+                                label = { Text("$target%") },
+                            )
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Road-Trip Charging Stop Planner Card
+    // 4. Compact Real-World Range Summary + Collapsible 100% Offline Distance Estimator
+    val plannerGradStart = MaterialTheme.colorScheme.primaryContainer
+    val plannerGradEnd = MaterialTheme.colorScheme.secondaryContainer
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(22.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Brush.linearGradient(listOf(plannerGradStart, plannerGradEnd)))
+                .padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
             Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Rounded.EvStation, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Column {
+                    Text(
+                        text = "Current Safe Range",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    )
+                    Text(
+                        text = formatDist(rangeEstimate.safeRangeToBufferMiles),
+                        fontSize = 32.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Text(
+                        text = "Leaves $arrivalBuffer% buffer • ${formatDist(rangeEstimate.currentRangeToZeroMiles)} to 0%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f),
+                    )
+                }
+                FilledTonalButton(
+                    onClick = { showOfflineDistanceMode = !showOfflineDistanceMode },
+                    shape = RoundedCornerShape(100.dp),
+                ) {
+                    Text(if (showOfflineDistanceMode) "Hide Offline" else "Offline Mode")
+                }
+            }
+
+            if (showOfflineDistanceMode) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.16f))
+                val enteredDistance = tripDistanceInput.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+                val tripMiles = if (distanceUnit == DistanceUnit.KM) enteredDistance * 0.621371 else enteredDistance
+                val offlinePlan = remember(tripMiles, startSoc, arrivalBuffer, chargeToPercent, batteryKwh, speed, weather, chargerTier) {
+                    if (tripMiles >= 5.0) {
+                        EvJourneyPlanner.planJourney(
+                            tripDistanceMiles = tripMiles,
+                            currentSocPercent = startSoc.toDouble(),
+                            arrivalBufferPercent = arrivalBuffer,
+                            chargeToPercent = chargeToPercent,
+                            batteryCapacityKwh = batteryKwh,
+                            speed = speed,
+                            weather = weather,
+                            chargerTier = chargerTier,
+                        )
+                    } else {
+                        null
+                    }
+                }
+
                 Text(
-                    text = "Offline Charging Stop Planner",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
+                    text = "Offline Distance Estimator (works with zero cell signal)",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+                OutlinedTextField(
+                    value = tripDistanceInput,
+                    onValueChange = { input -> tripDistanceInput = sanitizeDecimalInput(input) },
+                    label = { Text("Trip distance (${distanceUnit.label})") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    TRIP_DISTANCE_PRESETS_MI.forEach { mi ->
+                        val displayVal = if (distanceUnit == DistanceUnit.KM) (mi * 1.60934).roundToInt() else mi
+                        FilterChip(
+                            selected = tripDistanceInput == displayVal.toString(),
+                            onClick = { tripDistanceInput = displayVal.toString() },
+                            label = { Text("$displayVal ${distanceUnit.label}") },
+                        )
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ChargerSpeedTier.entries.forEach { tier ->
+                        FilterChip(
+                            selected = chargerTier == tier,
+                            onClick = { chargerTier = tier },
+                            label = { Text(tier.shortLabel) },
+                        )
+                    }
+                }
+                offlinePlan?.let { plan ->
+                    Text(
+                        text = if (plan.stops.isEmpty()) {
+                            "0 stops needed • Total ${EvJourneyPlanner.formatDuration(plan.totalMinutes)} • Arrive ~${plan.arrivalSocPercent}%"
+                        } else {
+                            "${plan.stops.size} stop(s) • Charging ${EvJourneyPlanner.formatDuration(plan.estimatedChargeMinutes)} • Total ${EvJourneyPlanner.formatDuration(plan.totalMinutes)} • Arrive ~${plan.arrivalSocPercent}%"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlaceSuggestionsCard(
+    suggestions: List<PlaceSuggestion>,
+    onSelect: (PlaceSuggestion) -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 4.dp,
+        shadowElevation = 2.dp,
+    ) {
+        Column {
+            suggestions.forEachIndexed { index, place ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSelect(place) }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.LocationOn,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = place.displayName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (place.subtitle.isNotBlank()) {
+                            Text(
+                                text = place.subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                if (index < suggestions.lastIndex) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AbrpRouteResultSection(
+    plan: AbrpRoutePlan,
+    darkMode: com.bluewink.android.model.DarkModePreference,
+    formatDist: (Int) -> String,
+    formatDetour: (Double) -> String,
+    onOpenFullRouteMaps: () -> Unit,
+    onNavigateToStop: (RealChargingStop) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Interactive Route + Charger Stop Map
+        RoutePlannerMapCard(
+            plan = plan,
+            darkMode = darkMode,
+            onOpenInGoogleMaps = onOpenFullRouteMaps,
+        )
+
+        // ABRP Summary Strip
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 14.dp, horizontal = 8.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
+                PlanStat(value = formatDist(plan.totalDistanceMiles.roundToInt()), label = "Distance")
+                PlanStat(value = EvJourneyPlanner.formatDuration(plan.totalMinutes), label = "Total")
+                PlanStat(
+                    value = if (plan.stops.isEmpty()) "0" else "${plan.stops.size} (${EvJourneyPlanner.formatDuration(plan.chargeMinutes)})",
+                    label = if (plan.stops.size == 1) "Stop" else "Stops",
+                )
+                PlanStat(value = "${plan.arrivalSocPercent}%", label = "Arrive")
+            }
+        }
+
+        plan.warningMessage?.let { warn ->
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = warn,
+                    modifier = Modifier.padding(10.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
                 )
             }
+        }
 
-            OutlinedTextField(
-                value = tripDistanceInput,
-                onValueChange = { input -> tripDistanceInput = sanitizeDecimalInput(input) },
-                label = { Text("Trip distance (${distanceUnit.label})") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // Quick distance presets
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                TRIP_DISTANCE_PRESETS_MI.forEach { mi ->
-                    val displayVal = if (distanceUnit == DistanceUnit.KM) (mi * 1.60934).roundToInt() else mi
-                    FilterChip(
-                        selected = tripDistanceInput == displayVal.toString(),
-                        onClick = { tripDistanceInput = displayVal.toString() },
-                        label = { Text("$displayVal ${distanceUnit.label}") },
-                    )
-                }
-            }
-
-            Text("Charger Speed", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ChargerSpeedTier.entries.forEach { tier ->
-                    FilterChip(
-                        selected = chargerTier == tier,
-                        onClick = { chargerTier = tier },
-                        label = { Text(tier.shortLabel) },
-                    )
-                }
-            }
-
-            Text("Arrival Buffer", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(10, 15, 20).forEach { buf ->
-                    FilterChip(
-                        selected = arrivalBuffer == buf,
-                        onClick = { arrivalBuffer = buf },
-                        label = { Text("Arrive ≥ $buf%") },
-                    )
-                }
-            }
-
-            Text("Charge To at Stops", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(80, 90).forEach { target ->
-                    FilterChip(
-                        selected = chargeToPercent == target,
-                        onClick = { chargeToPercent = target },
-                        label = { Text("Charge to $target%") },
-                    )
-                }
-            }
-
-            // Journey Plan Results Timeline
-            journeyPlan?.let { plan ->
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                plan.warningMessage?.let { warn ->
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = warn,
-                            modifier = Modifier.padding(10.dp),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                        )
-                    }
-                }
-
-                // Summary Strip
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    modifier = Modifier.fillMaxWidth(),
+        // ABRP Step-by-Step Vertical Route Timeline
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.48f)),
+        ) {
+            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                // Start Node
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    Surface(
+                        shape = CircleShape,
+                        color = Color(0xFF00B87C),
+                        modifier = Modifier.size(28.dp),
                     ) {
-                        PlanStat(
-                            value = if (plan.stops.isEmpty()) "0" else "${plan.stops.size}",
-                            label = if (plan.stops.size == 1) "Stop" else "Stops",
-                        )
-                        PlanStat(
-                            value = EvJourneyPlanner.formatDuration(plan.estimatedChargeMinutes),
-                            label = "Charging",
-                        )
-                        PlanStat(
-                            value = EvJourneyPlanner.formatDuration(plan.totalMinutes),
-                            label = "Total Trip",
-                        )
-                        PlanStat(
-                            value = "${plan.arrivalSocPercent}%",
-                            label = "Arrival",
-                        )
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("A", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(plan.origin.displayName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Depart with ${plan.startSocPercent}% battery", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
 
-                if (plan.isFeasible && plan.stops.isEmpty()) {
+                if (plan.stops.isEmpty()) {
                     Row(
+                        modifier = Modifier.padding(start = 38.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Icon(Icons.Rounded.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF00B87C))
                         Text(
-                            text = "No charging stops needed! Arrive with ~${plan.arrivalSocPercent}% battery.",
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = "Direct drive • ${formatDist(plan.finalLegMiles)} (${EvJourneyPlanner.formatDuration(plan.finalLegMinutes)}) • No charging stops needed",
+                            style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
-                } else if (plan.stops.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        plan.stops.forEach { stop ->
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.surface,
-                                modifier = Modifier.fillMaxWidth(),
+                } else {
+                    plan.stops.forEach { stop ->
+                        if (stop.legDistanceMiles > 0) {
+                            Text(
+                                text = "↓ Drive ${formatDist(stop.legDistanceMiles)} • ${EvJourneyPlanner.formatDuration(stop.legDriveMinutes)}",
+                                modifier = Modifier.padding(start = 38.dp),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color(0xFFFF8F00),
+                                    modifier = Modifier.size(30.dp),
                                 ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(30.dp),
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(
-                                                text = "${stop.stopNumber}",
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.onPrimary,
-                                            )
-                                        }
-                                    }
-                                    Column(modifier = Modifier.weight(1f)) {
+                                    Box(contentAlignment = Alignment.Center) {
                                         Text(
-                                            text = if (stop.atMile == 0) "Charge before departing" else "Stop at ${formatDist(stop.atMile)}",
-                                            style = MaterialTheme.typography.bodyMedium,
+                                            text = "${stop.stopNumber}",
+                                            style = MaterialTheme.typography.labelLarge,
                                             fontWeight = FontWeight.Bold,
-                                        )
-                                        Text(
-                                            text = "${stop.arriveSocPercent}% → ${stop.departSocPercent}% (+${stop.energyAddedKwh.roundToInt()} kWh)",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                    Surface(
-                                        shape = RoundedCornerShape(100.dp),
-                                        color = MaterialTheme.colorScheme.tertiaryContainer,
-                                    ) {
-                                        Text(
-                                            text = "~${stop.chargeMinutes}m",
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            color = Color.White,
                                         )
                                     }
                                 }
-                            }
-                        }
-
-                        // Arrival finish row (only when feasible)
-                        if (plan.isFeasible) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Icon(Icons.Rounded.Flag, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
-                                Text(
-                                    text = "Arrive at ${formatDist(plan.tripDistanceMiles.roundToInt())} with ~${plan.arrivalSocPercent}% battery",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = stop.stationName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val metaParts = buildList {
+                                        add(stop.network)
+                                        add("${stop.powerKw} kW")
+                                        stop.stallCount?.let { add("$it stalls") }
+                                        if (!stop.isEstimatedZone && stop.detourMiles >= 0.2) {
+                                            add(formatDetour(stop.detourMiles))
+                                        }
+                                    }
+                                    Text(
+                                        text = metaParts.joinToString(" • "),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "Arrive ${stop.arriveSocPercent}% → Charge to ${stop.departSocPercent}% (+${stop.energyAddedKwh.roundToInt()} kWh • ~${stop.chargeMinutes}m)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                IconButton(onClick = { onNavigateToStop(stop) }) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Navigation,
+                                        contentDescription = "Navigate to charger stop",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
                             }
                         }
                     }
 
-                    FilledTonalButton(
-                        onClick = {
-                            val uri = Uri.parse("geo:0,0?q=EV+fast+charging+station")
-                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(100.dp),
+                    Text(
+                        text = "↓ Final leg ${formatDist(plan.finalLegMiles)} • ${EvJourneyPlanner.formatDuration(plan.finalLegMinutes)}",
+                        modifier = Modifier.padding(start = 38.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                // Destination Node
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(28.dp),
                     ) {
-                        Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Find Fast Chargers in Maps", fontWeight = FontWeight.SemiBold)
+                        Box(contentAlignment = Alignment.Center) {
+                            Text("B", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimary)
+                        }
                     }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(plan.destination.displayName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("Arrive with ~${plan.arrivalSocPercent}% battery", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = onOpenFullRouteMaps,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(100.dp),
+                ) {
+                    Icon(Icons.Rounded.Navigation, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (plan.stops.isEmpty()) {
+                            "Send Route to Google Maps / Android Auto"
+                        } else {
+                            "Send Multi-Stop Route (${plan.stops.size} Stops) to Maps"
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
         }

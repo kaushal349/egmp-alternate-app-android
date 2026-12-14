@@ -519,7 +519,7 @@ fun StatusScreen(
                 Text("Wake Vehicle", fontWeight = FontWeight.SemiBold)
             }
             Text(
-                text = "Wakes the car over cellular to fetch live status and location",
+                text = "Pull down from the top or tap Wake Vehicle to fetch live status & location",
                 modifier = Modifier.fillMaxWidth(),
                 textAlign = TextAlign.Center,
                 style = MaterialTheme.typography.bodySmall,

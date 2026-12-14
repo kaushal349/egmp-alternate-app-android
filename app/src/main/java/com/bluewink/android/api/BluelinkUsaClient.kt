@@ -136,6 +136,13 @@ class BluelinkUsaClient(
         }
         if (noCache || current.status.lastStatusCheckMs + statusCheckIntervalMs < now) {
             val updatedStatus = fetchCarStatus(current.car.id, forceUpdate = false, includeLocation = includeLocation)
+            // Guard against Hyundai's cached endpoint returning an older stale snapshot
+            // that would overwrite a fresher live wake snapshot we already hold.
+            if (updatedStatus.lastRemoteStatusCheckMs > 0L &&
+                current.status.lastRemoteStatusCheckMs > updatedStatus.lastRemoteStatusCheckMs
+            ) {
+                return VehicleSnapshot(current.car, current.status)
+            }
             val updated = current.copy(
                 tokens = tokens ?: current.tokens,
                 status = updatedStatus,

@@ -104,10 +104,10 @@ fun SettingsScreen(
     var pin by remember { mutableStateOf(state.config.auth.pin) }
     var vin by remember { mutableStateOf(state.config.vin.orEmpty()) }
     var licensePlate by remember { mutableStateOf(state.config.licensePlate) }
-    var tempUnit by remember { mutableStateOf(state.config.tempUnit) }
-    var distanceUnit by remember { mutableStateOf(state.config.distanceUnit) }
-    var appTheme by remember { mutableStateOf(state.config.theme) }
-    var darkMode by remember { mutableStateOf(state.config.darkMode) }
+    val tempUnit = state.config.tempUnit
+    val distanceUnit = state.config.distanceUnit
+    val appTheme = state.config.theme
+    val darkMode = state.config.darkMode
 
     var showPassword by remember { mutableStateOf(false) }
     var showPin by remember { mutableStateOf(false) }
@@ -190,13 +190,6 @@ fun SettingsScreen(
         if (state.config.licensePlate != licensePlate) {
             licensePlate = state.config.licensePlate
         }
-    }
-
-    LaunchedEffect(state.config.tempUnit, state.config.distanceUnit, state.config.theme, state.config.darkMode) {
-        tempUnit = state.config.tempUnit
-        distanceUnit = state.config.distanceUnit
-        appTheme = state.config.theme
-        darkMode = state.config.darkMode
     }
 
     Column(
@@ -535,7 +528,6 @@ fun SettingsScreen(
                         FilterChip(
                             selected = appTheme == option,
                             onClick = {
-                                appTheme = option
                                 onUpdateTheme(option, darkMode)
                             },
                             leadingIcon = {
@@ -557,7 +549,6 @@ fun SettingsScreen(
                         FilterChip(
                             selected = darkMode == mode,
                             onClick = {
-                                darkMode = mode
                                 onUpdateTheme(appTheme, mode)
                             },
                             label = { Text(mode.label) },
@@ -582,7 +573,6 @@ fun SettingsScreen(
                         FilterChip(
                             selected = tempUnit == unit,
                             onClick = {
-                                tempUnit = unit
                                 onUpdatePreferences(unit, distanceUnit)
                             },
                             label = { Text(if (unit == TempUnit.C) "Celsius (°C)" else "Fahrenheit (°F)") },
@@ -596,7 +586,6 @@ fun SettingsScreen(
                         FilterChip(
                             selected = distanceUnit == unit,
                             onClick = {
-                                distanceUnit = unit
                                 onUpdatePreferences(tempUnit, unit)
                             },
                             label = { Text(if (unit == DistanceUnit.KM) "Kilometers (km)" else "Miles (mi)") },
