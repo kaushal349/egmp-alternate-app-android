@@ -1,5 +1,6 @@
 package com.bluewink.android
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -9,6 +10,8 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DirectionsCar
+import androidx.compose.material.icons.rounded.LocalParking
+import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CenterAlignedTopAppBar
@@ -20,44 +23,77 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.bluewink.android.insights.WatchdogNotificationHelper
 import com.bluewink.android.model.DarkModePreference
+import com.bluewink.android.parking.ParkingNotificationHelper
 import com.bluewink.android.ui.screens.CommandsScreen
+import com.bluewink.android.ui.screens.DriveScreen
+import com.bluewink.android.ui.screens.ParkingScreen
 import com.bluewink.android.ui.screens.SettingsScreen
 import com.bluewink.android.ui.screens.StatusScreen
 import com.bluewink.android.ui.theme.BluewinkTheme
 import com.bluewink.android.viewmodel.CarViewModel
 
 class MainActivity : ComponentActivity() {
+    private val pendingTab = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleTabIntent(intent)
         enableEdgeToEdge()
         setContent {
-            BluewinkApp()
+            BluewinkApp(
+                requestedTab = pendingTab.value,
+                onTabRequestHandled = { pendingTab.value = null },
+            )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleTabIntent(intent)
+    }
+
+    private fun handleTabIntent(intent: Intent?) {
+        val tab = intent?.getStringExtra(ParkingNotificationHelper.EXTRA_OPEN_TAB)
+        if (!tab.isNullOrBlank()) {
+            pendingTab.value = tab
         }
     }
 }
 
 private enum class NavTab(val route: String, val label: String, val icon: ImageVector) {
     STATUS("status", "Status", Icons.Rounded.DirectionsCar),
-    COMMANDS("commands", "Commands", Icons.Rounded.Tune),
+    PARKING("parking", "Parking", Icons.Rounded.LocalParking),
+    DRIVE("drive", "Drive", Icons.Rounded.Route),
+    COMMANDS("commands", "Controls", Icons.Rounded.Tune),
     SETTINGS("settings", "Settings", Icons.Rounded.Settings),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun BluewinkApp(viewModel: CarViewModel = viewModel()) {
+fun BluewinkApp(
+    requestedTab: String? = null,
+    onTabRequestHandled: () -> Unit = {},
+    viewModel: CarViewModel = viewModel(),
+) {
     val navController = rememberNavController()
     val state by viewModel.uiState.collectAsState()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -72,6 +108,37 @@ fun BluewinkApp(viewModel: CarViewModel = viewModel()) {
             launchSingleTop = true
             restoreState = true
         }
+    }
+
+    LaunchedEffect(requestedTab) {
+        when (requestedTab) {
+            ParkingNotificationHelper.TAB_PARKING -> {
+                viewModel.reloadParkingFromStorage()
+                navigateTo(NavTab.PARKING)
+                onTabRequestHandled()
+            }
+            WatchdogNotificationHelper.TAB_DRIVE -> {
+                viewModel.reloadParkingFromStorage()
+                navigateTo(NavTab.DRIVE)
+                onTabRequestHandled()
+            }
+            WatchdogNotificationHelper.TAB_STATUS -> {
+                viewModel.reloadParkingFromStorage()
+                navigateTo(NavTab.STATUS)
+                onTabRequestHandled()
+            }
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.reloadParkingFromStorage()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val systemDark = isSystemInDarkTheme()
@@ -137,6 +204,30 @@ fun BluewinkApp(viewModel: CarViewModel = viewModel()) {
                     onWakeVehicle = { viewModel.refreshStatus(forceWake = true, includeLocation = true) },
                     onOpenSettings = { navigateTo(NavTab.SETTINGS) },
                     onTryDemo = { viewModel.startDemoMode() },
+                )
+            }
+            composable(NavTab.PARKING.route) {
+                ParkingScreen(
+                    state = state,
+                    onSaveSpotNow = { viewModel.saveCurrentLocationAsParkedSpot() },
+                    onSaveBluelinkSpot = { viewModel.saveBluelinkLocationAsParkedSpot() },
+                    onUpdateDetails = { floor, note -> viewModel.updateParkedSpotDetails(floor, note) },
+                    onAttachPhoto = { viewModel.attachParkingPhoto(it) },
+                    onSetTimer = { viewModel.setParkingTimer(it) },
+                    onMarkReturned = { viewModel.markReturnedToCar() },
+                    onRestoreHistorySpot = { viewModel.restoreSpotFromHistory(it) },
+                    onClearHistory = { viewModel.clearParkingHistory() },
+                    onUpdateSettings = { viewModel.updateParkingSettings(it) },
+                    onClearMessage = { viewModel.clearParkingMessage() },
+                )
+            }
+            composable(NavTab.DRIVE.route) {
+                DriveScreen(
+                    state = state,
+                    onUpdateWatchdogSettings = { viewModel.updateWatchdogSettings(it) },
+                    onMarkMaintenanceDone = { id, odo -> viewModel.markMaintenanceCompleted(id, odo) },
+                    onAddManualTrip = { dist, startSoc, endSoc -> viewModel.addManualTrip(dist, startSoc, endSoc) },
+                    onClearTrips = { viewModel.clearTripHistory() },
                 )
             }
             composable(NavTab.COMMANDS.route) {

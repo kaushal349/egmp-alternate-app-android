@@ -5,6 +5,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bluewink.android.api.BluelinkClient
 import com.bluewink.android.api.BluelinkFactory
+import com.bluewink.android.insights.EvInsightsCalculator
+import com.bluewink.android.insights.WatchdogScheduler
 import com.bluewink.android.model.AppConfig
 import com.bluewink.android.model.AppTheme
 import com.bluewink.android.model.BluelinkCar
@@ -16,10 +18,24 @@ import com.bluewink.android.model.ClimateSettings
 import com.bluewink.android.model.CommandResult
 import com.bluewink.android.model.DarkModePreference
 import com.bluewink.android.model.DistanceUnit
+import com.bluewink.android.model.MaintenanceItem
+import com.bluewink.android.model.ParkedSpot
+import com.bluewink.android.model.ParkingSettings
+import com.bluewink.android.model.ParkingTriggerSource
 import com.bluewink.android.model.TempUnit
+import com.bluewink.android.model.TripRecord
+import com.bluewink.android.model.TwelveVoltSample
+import com.bluewink.android.model.WatchdogSettings
+import com.bluewink.android.parking.BluetoothParkingHelper
+import com.bluewink.android.parking.BluetoothParkingReceiver
+import com.bluewink.android.parking.ParkingEventBus
+import com.bluewink.android.parking.ParkingNotificationHelper
+import com.bluewink.android.parking.ParkingTimerScheduler
 import com.bluewink.android.storage.AndroidEncryptedStore
 import com.bluewink.android.storage.BluewinkStorage
 import com.bluewink.android.utils.ErrorMessages
+import java.io.File
+import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,6 +56,15 @@ data class CarUiState(
     val commandFeedback: CommandFeedback? = null,
     val error: String? = null,
     val commandError: String? = null,
+    val activeParkedSpot: ParkedSpot? = null,
+    val parkingHistory: List<ParkedSpot> = emptyList(),
+    val parkingSettings: ParkingSettings = ParkingSettings(),
+    val isSavingParkingSpot: Boolean = false,
+    val parkingMessage: String? = null,
+    val watchdogSettings: WatchdogSettings = WatchdogSettings(),
+    val twelveVoltHistory: List<TwelveVoltSample> = emptyList(),
+    val tripHistory: List<TripRecord> = emptyList(),
+    val maintenanceItems: List<MaintenanceItem> = emptyList(),
 )
 
 data class CommandFeedback(
@@ -57,8 +82,30 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     init {
         val savedConfig = storage.loadConfig() ?: AppConfig()
         val savedClimate = resolveClimateSettings(storage.loadClimateSettings(), savedConfig.tempUnit)
+        val savedSpot = storage.loadActiveParkedSpot()
+        val savedHistory = storage.loadParkingHistory()
+        val savedParkingSettings = storage.loadParkingSettings()
+        val savedWatchdogSettings = storage.loadWatchdogSettings()
+        val saved12v = storage.loadTwelveVoltHistory()
+        val savedTrips = storage.loadTripHistory()
+        val savedMaintenance = storage.loadMaintenanceItems()
         _uiState.update {
-            it.copy(config = savedConfig, climateSettings = savedClimate)
+            it.copy(
+                config = savedConfig,
+                climateSettings = savedClimate,
+                activeParkedSpot = savedSpot,
+                parkingHistory = savedHistory,
+                parkingSettings = savedParkingSettings,
+                watchdogSettings = savedWatchdogSettings,
+                twelveVoltHistory = saved12v,
+                tripHistory = savedTrips,
+                maintenanceItems = savedMaintenance,
+            )
+        }
+        viewModelScope.launch {
+            ParkingEventBus.updates.collect {
+                reloadParkingFromStorage()
+            }
         }
         if (savedConfig.isDemo || savedConfig.auth.username.isNotBlank() || savedConfig.auth.refreshToken.isNotBlank()) {
             connect(savedConfig, forceFreshLogin = false)
@@ -134,6 +181,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                         error = null,
                     )
                 }
+                recordStatusTelemetry(snapshot.status, isDemo = newClient.isDemo)
 
                 // When restoring a cached session on app startup, immediately fetch latest server status in background
                 if (!forceFreshLogin && !newClient.isDemo) {
@@ -191,6 +239,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                         isLoading = false,
                     )
                 }
+                recordStatusTelemetry(snapshot.status, isDemo = activeClient.isDemo)
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -250,13 +299,273 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnectAndReset() {
+        val app = getApplication<Application>()
+        ParkingTimerScheduler.cancel(app)
+        ParkingNotificationHelper.cancelParkedNotification(app)
+        WatchdogScheduler.cancelChargingMonitor(app)
         storage.clearAll()
         client = null
         val fresh = AppConfig()
         _uiState.value = CarUiState(
             config = fresh,
             climateSettings = resolveClimateSettings(null, fresh.tempUnit),
+            maintenanceItems = storage.loadMaintenanceItems(),
         )
+    }
+
+    fun reloadParkingFromStorage() {
+        _uiState.update {
+            it.copy(
+                activeParkedSpot = storage.loadActiveParkedSpot(),
+                parkingHistory = storage.loadParkingHistory(),
+                parkingSettings = storage.loadParkingSettings(),
+                watchdogSettings = storage.loadWatchdogSettings(),
+                twelveVoltHistory = storage.loadTwelveVoltHistory(),
+                tripHistory = storage.loadTripHistory(),
+                maintenanceItems = storage.loadMaintenanceItems(),
+            )
+        }
+    }
+
+    fun saveCurrentLocationAsParkedSpot() {
+        val app = getApplication<Application>()
+        if (!BluetoothParkingHelper.hasAnyLocationPermission(app)) {
+            _uiState.update { it.copy(parkingMessage = "Location permission is needed to save your spot.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSavingParkingSpot = true, parkingMessage = null) }
+            val location = BluetoothParkingReceiver.captureBestOfflineLocation(app, timeoutMs = 8_000L)
+            if (location == null) {
+                _uiState.update {
+                    it.copy(
+                        isSavingParkingSpot = false,
+                        parkingMessage = "Couldn't get a GPS fix yet. Step near an opening or try again.",
+                    )
+                }
+                return@launch
+            }
+            val previous = storage.loadActiveParkedSpot()
+            val updatedHistory = if (previous != null) {
+                storage.appendParkingHistory(previous)
+            } else {
+                storage.loadParkingHistory()
+            }
+            val carLabel = _uiState.value.car?.nickName?.ifBlank { _uiState.value.car?.modelName }
+                ?: _uiState.value.parkingSettings.carBluetoothName
+            val spot = ParkedSpot(
+                id = UUID.randomUUID().toString(),
+                latitude = location.latitude,
+                longitude = location.longitude,
+                altitudeMeters = if (location.hasAltitude()) location.altitude else null,
+                accuracyMeters = if (location.hasAccuracy()) location.accuracy else null,
+                parkedAtMs = System.currentTimeMillis(),
+                source = ParkingTriggerSource.MANUAL,
+                deviceName = carLabel,
+            )
+            storage.saveActiveParkedSpot(spot)
+            ParkingTimerScheduler.cancel(app)
+            _uiState.update {
+                it.copy(
+                    activeParkedSpot = spot,
+                    parkingHistory = updatedHistory,
+                    isSavingParkingSpot = false,
+                    parkingMessage = "Parking spot saved offline",
+                )
+            }
+        }
+    }
+
+    fun saveBluelinkLocationAsParkedSpot() {
+        val loc = _uiState.value.status?.location ?: return
+        val app = getApplication<Application>()
+        val previous = storage.loadActiveParkedSpot()
+        val updatedHistory = if (previous != null) {
+            storage.appendParkingHistory(previous)
+        } else {
+            storage.loadParkingHistory()
+        }
+        val carLabel = _uiState.value.car?.nickName?.ifBlank { _uiState.value.car?.modelName }
+        val spot = ParkedSpot(
+            id = UUID.randomUUID().toString(),
+            latitude = loc.latitude,
+            longitude = loc.longitude,
+            parkedAtMs = System.currentTimeMillis(),
+            source = ParkingTriggerSource.BLUELINK_GPS,
+            deviceName = carLabel,
+        )
+        storage.saveActiveParkedSpot(spot)
+        ParkingTimerScheduler.cancel(app)
+        _uiState.update {
+            it.copy(
+                activeParkedSpot = spot,
+                parkingHistory = updatedHistory,
+                parkingMessage = "Saved using your car's Bluelink GPS",
+            )
+        }
+    }
+
+    fun updateParkedSpotDetails(floorLevel: String, note: String) {
+        val current = _uiState.value.activeParkedSpot ?: return
+        val updated = current.copy(
+            floorLevel = floorLevel.trim(),
+            note = note.trim(),
+        )
+        storage.saveActiveParkedSpot(updated)
+        _uiState.update { it.copy(activeParkedSpot = updated, parkingMessage = "Spot details saved") }
+    }
+
+    fun attachParkingPhoto(photoPath: String?) {
+        val current = _uiState.value.activeParkedSpot ?: return
+        val oldPath = current.photoPath
+        if (oldPath != null && oldPath != photoPath) {
+            runCatching { File(oldPath).delete() }
+        }
+        val updated = current.copy(photoPath = photoPath)
+        storage.saveActiveParkedSpot(updated)
+        _uiState.update {
+            it.copy(
+                activeParkedSpot = updated,
+                parkingMessage = if (photoPath != null) "Photo saved offline" else "Photo removed",
+            )
+        }
+    }
+
+    fun setParkingTimer(durationMinutes: Int?) {
+        val current = _uiState.value.activeParkedSpot ?: return
+        val app = getApplication<Application>()
+        val endMs = durationMinutes?.let { System.currentTimeMillis() + it * 60_000L }
+        if (endMs != null) {
+            ParkingTimerScheduler.schedule(app, endMs)
+        } else {
+            ParkingTimerScheduler.cancel(app)
+        }
+        val updated = current.copy(timerEndAtMs = endMs)
+        storage.saveActiveParkedSpot(updated)
+        _uiState.update {
+            it.copy(
+                activeParkedSpot = updated,
+                parkingMessage = if (durationMinutes != null) "Timer set for $durationMinutes min" else "Timer cleared",
+            )
+        }
+    }
+
+    fun markReturnedToCar() {
+        val current = _uiState.value.activeParkedSpot ?: return
+        val app = getApplication<Application>()
+        val updatedHistory = storage.appendParkingHistory(current)
+        storage.clearActiveParkedSpot()
+        ParkingTimerScheduler.cancel(app)
+        ParkingNotificationHelper.cancelParkedNotification(app)
+        _uiState.update {
+            it.copy(
+                activeParkedSpot = null,
+                parkingHistory = updatedHistory,
+                parkingMessage = "Cleared — welcome back to your car!",
+            )
+        }
+    }
+
+    fun restoreSpotFromHistory(spot: ParkedSpot) {
+        val current = _uiState.value.activeParkedSpot
+        val historyWithoutTarget = storage.loadParkingHistory().filterNot { it.id == spot.id }
+        val updatedHistory = if (current != null) {
+            (listOf(current) + historyWithoutTarget).take(15)
+        } else {
+            historyWithoutTarget
+        }
+        storage.saveParkingHistory(updatedHistory)
+        storage.saveActiveParkedSpot(spot)
+        _uiState.update {
+            it.copy(
+                activeParkedSpot = spot,
+                parkingHistory = updatedHistory,
+                parkingMessage = "Navigating to saved spot",
+            )
+        }
+    }
+
+    fun clearParkingHistory() {
+        storage.loadParkingHistory().forEach { spot ->
+            spot.photoPath?.let { path -> runCatching { File(path).delete() } }
+        }
+        storage.clearParkingHistory()
+        _uiState.update { it.copy(parkingHistory = emptyList()) }
+    }
+
+    fun updateParkingSettings(settings: ParkingSettings) {
+        storage.saveParkingSettings(settings)
+        _uiState.update { it.copy(parkingSettings = settings) }
+    }
+
+    fun clearParkingMessage() {
+        _uiState.update { it.copy(parkingMessage = null) }
+    }
+
+    fun updateWatchdogSettings(settings: WatchdogSettings) {
+        storage.saveWatchdogSettings(settings)
+        _uiState.update { it.copy(watchdogSettings = settings) }
+        val app = getApplication<Application>()
+        if (!settings.chargeTargetAlertEnabled && !settings.chargeFaultAlertEnabled) {
+            WatchdogScheduler.cancelChargingMonitor(app)
+        } else if (_uiState.value.status?.isCharging == true && !_uiState.value.isDemo) {
+            WatchdogScheduler.scheduleChargingMonitor(app, delayMinutes = 10L)
+        }
+    }
+
+    fun markMaintenanceCompleted(itemId: String, odometerMiles: Int) {
+        val now = System.currentTimeMillis()
+        val updated = _uiState.value.maintenanceItems.map { item ->
+            if (item.id == itemId) {
+                item.copy(lastCompletedOdometer = odometerMiles.coerceAtLeast(0), lastCompletedAtMs = now)
+            } else {
+                item
+            }
+        }
+        storage.saveMaintenanceItems(updated)
+        _uiState.update { it.copy(maintenanceItems = updated) }
+    }
+
+    fun addManualTrip(distanceMiles: Double, startSoc: Double?, endSoc: Double?) {
+        val now = System.currentTimeMillis()
+        val trip = EvInsightsCalculator.buildTripRecord(
+            id = UUID.randomUUID().toString(),
+            startedAtMs = now - 30 * 60_000L,
+            endedAtMs = now,
+            distanceMiles = distanceMiles,
+            startSoc = startSoc,
+            endSoc = endSoc,
+            settings = _uiState.value.watchdogSettings,
+            deviceName = _uiState.value.car?.nickName?.ifBlank { _uiState.value.car?.modelName } ?: "Manual Entry",
+            pendingBluelinkSync = false,
+        )
+        val updated = storage.upsertTripRecord(trip)
+        _uiState.update { it.copy(tripHistory = updated) }
+    }
+
+    fun clearTripHistory() {
+        storage.clearTripHistory()
+        _uiState.update { it.copy(tripHistory = emptyList()) }
+    }
+
+    private fun recordStatusTelemetry(status: BluelinkStatus, isDemo: Boolean) {
+        if (status.twelveSoc in 1..100) {
+            val updated12v = storage.appendTwelveVoltSample(
+                TwelveVoltSample(
+                    timestampMs = System.currentTimeMillis(),
+                    percent = status.twelveSoc,
+                    isParked = !status.engineOn,
+                ),
+            )
+            _uiState.update { it.copy(twelveVoltHistory = updated12v) }
+        }
+        if (!isDemo) {
+            val watchdog = _uiState.value.watchdogSettings
+            val app = getApplication<Application>()
+            if (status.isCharging && (watchdog.chargeTargetAlertEnabled || watchdog.chargeFaultAlertEnabled)) {
+                WatchdogScheduler.scheduleChargingMonitor(app, delayMinutes = 10L)
+            }
+        }
     }
 
     fun clearCommandFeedback() {

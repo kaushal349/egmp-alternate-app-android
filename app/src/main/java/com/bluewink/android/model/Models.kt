@@ -189,3 +189,108 @@ data class CommandResult(
     val isSuccess: Boolean,
     val status: BluelinkStatus? = null,
 )
+
+@Serializable
+enum class ParkingTriggerSource(val label: String) {
+    BLUETOOTH_AUTO("Auto (Bluetooth)"),
+    MANUAL("Manual Pin"),
+    BLUELINK_GPS("Bluelink GPS"),
+}
+
+@Serializable
+data class ParkedSpot(
+    val id: String,
+    val latitude: Double,
+    val longitude: Double,
+    val altitudeMeters: Double? = null,
+    val accuracyMeters: Float? = null,
+    val parkedAtMs: Long,
+    val source: ParkingTriggerSource = ParkingTriggerSource.MANUAL,
+    val deviceName: String? = null,
+    val floorLevel: String = "",
+    val note: String = "",
+    val photoPath: String? = null,
+    val timerEndAtMs: Long? = null,
+)
+
+@Serializable
+data class ParkingSettings(
+    val autoParkEnabled: Boolean = true,
+    val autoClearOnReconnect: Boolean = true,
+    val carBluetoothAddress: String? = null,
+    val carBluetoothName: String? = null,
+    val autoMatchVehicleName: Boolean = true,
+    val notifyOnAutoPark: Boolean = true,
+)
+
+data class PairedBluetoothDevice(
+    val name: String,
+    val address: String,
+)
+
+@Serializable
+data class TwelveVoltSample(
+    val timestampMs: Long,
+    val percent: Int,
+    val isParked: Boolean = true,
+)
+
+@Serializable
+data class ActiveDriveSession(
+    val id: String,
+    val startedAtMs: Long,
+    val startOdometer: Int = 0,
+    val startSoc: Double? = null,
+    val startLatitude: Double? = null,
+    val startLongitude: Double? = null,
+    val distanceUnit: DistanceUnit = DistanceUnit.MI,
+    val deviceName: String? = null,
+)
+
+@Serializable
+data class TripRecord(
+    val id: String,
+    val startedAtMs: Long,
+    val endedAtMs: Long,
+    val distanceMiles: Double,
+    val startSoc: Double? = null,
+    val endSoc: Double? = null,
+    val energyUsedKwh: Double? = null,
+    val efficiencyMiPerKwh: Double? = null,
+    val estimatedCostUsd: Double? = null,
+    val gasSavingsUsd: Double? = null,
+    val deviceName: String? = null,
+    val pendingBluelinkSync: Boolean = false,
+)
+
+@Serializable
+data class MaintenanceItem(
+    val id: String,
+    val title: String,
+    val intervalMiles: Int,
+    val lastCompletedOdometer: Int = 0,
+    val lastCompletedAtMs: Long? = null,
+    val notes: String = "",
+)
+
+@Serializable
+data class WatchdogSettings(
+    val lockWatchdogEnabled: Boolean = true,
+    val chargeTargetAlertEnabled: Boolean = true,
+    val chargeTargetPercent: Int = 80,
+    val chargeFaultAlertEnabled: Boolean = true,
+    val twelveVoltAlertEnabled: Boolean = true,
+    val twelveVoltLowThreshold: Int = 70,
+    val autoTripLogEnabled: Boolean = true,
+    val electricityRatePerKwh: Double = 0.22,
+    val gasPricePerGallon: Double = 4.50,
+    val batteryCapacityKwh: Double = 77.4,
+)
+
+@Serializable
+data class ChargeAlertState(
+    val lastWasCharging: Boolean = false,
+    val lastSoc: Double = 0.0,
+    val targetAlertSentForSession: Boolean = false,
+    val faultAlertSentForSession: Boolean = false,
+)

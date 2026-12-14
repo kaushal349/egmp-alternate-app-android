@@ -1,0 +1,296 @@
+package com.bluewink.android.insights
+
+import com.bluewink.android.model.BluelinkStatus
+import com.bluewink.android.model.ChargeAlertState
+import com.bluewink.android.model.MaintenanceItem
+import com.bluewink.android.model.TripRecord
+import com.bluewink.android.model.TwelveVoltSample
+import com.bluewink.android.model.WatchdogSettings
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+enum class TwelveVoltHealthStatus(val label: String) {
+    HEALTHY("Healthy"),
+    WATCH("Keep an Eye"),
+    ALERT("Attention Needed"),
+}
+
+data class TwelveVoltAnalysis(
+    val latestPercent: Int?,
+    val minRecentPercent: Int?,
+    val parkedDropDelta: Int,
+    val status: TwelveVoltHealthStatus,
+    val summary: String,
+    val shouldAlert: Boolean,
+)
+
+data class ChargeMonitorEvaluation(
+    val nextState: ChargeAlertState,
+    val targetReachedAlert: String? = null,
+    val chargeFaultAlert: String? = null,
+    val shouldKeepMonitoring: Boolean,
+)
+
+data class TripSummary(
+    val tripCount: Int,
+    val totalMiles: Double,
+    val averageMiPerKwh: Double?,
+    val totalElectricityCostUsd: Double,
+    val totalGasSavingsUsd: Double,
+)
+
+enum class MaintenanceUrgency(val label: String) {
+    OK("On Track"),
+    DUE_SOON("Due Soon"),
+    OVERDUE("Overdue"),
+}
+
+data class MaintenanceEvaluation(
+    val item: MaintenanceItem,
+    val nextDueOdometer: Int,
+    val milesRemaining: Int,
+    val progress: Float,
+    val urgency: MaintenanceUrgency,
+)
+
+object EvInsightsCalculator {
+    private const val COMPARABLE_GAS_SUV_MPG = 28.0
+    private const val SHARP_PARKED_DROP_THRESHOLD = 10
+    private const val MAINTENANCE_DUE_SOON_MILES = 750
+
+    fun evaluatePostParkAlerts(status: BluelinkStatus, settings: WatchdogSettings): List<String> {
+        if (!settings.lockWatchdogEnabled) return emptyList()
+        return buildList {
+            if (!status.locked) add("Doors are still unlocked")
+            if (status.anyDoorOpen) add("A door was left open")
+            if (status.trunkOpen) add("Trunk was left open")
+            if (status.hoodOpen) add("Frunk was left open")
+        }
+    }
+
+    fun analyzeTwelveVoltHealth(
+        samples: List<TwelveVoltSample>,
+        currentPercent: Int?,
+        lowThreshold: Int = 70,
+    ): TwelveVoltAnalysis {
+        val latest = currentPercent ?: samples.lastOrNull()?.percent
+        if (latest == null) {
+            return TwelveVoltAnalysis(
+                latestPercent = null,
+                minRecentPercent = null,
+                parkedDropDelta = 0,
+                status = TwelveVoltHealthStatus.HEALTHY,
+                summary = "Connect to your vehicle to start tracking 12V battery & ICCU health.",
+                shouldAlert = false,
+            )
+        }
+
+        val recent = samples.takeLast(14)
+        val minRecent = (recent.map { it.percent } + latest).minOrNull() ?: latest
+
+        // Check if 12V dropped sharply between consecutive parked readings
+        val parkedSamples = recent.filter { it.isParked }
+        val dropDelta = if (parkedSamples.size >= 2) {
+            val prev = parkedSamples[parkedSamples.size - 2].percent
+            (prev - latest).coerceAtLeast(0)
+        } else {
+            0
+        }
+
+        return when {
+            latest <= lowThreshold -> TwelveVoltAnalysis(
+                latestPercent = latest,
+                minRecentPercent = minRecent,
+                parkedDropDelta = dropDelta,
+                status = TwelveVoltHealthStatus.ALERT,
+                summary = "12V battery is low ($latest%). Check for accessories or ICCU drain.",
+                shouldAlert = true,
+            )
+            dropDelta >= SHARP_PARKED_DROP_THRESHOLD -> TwelveVoltAnalysis(
+                latestPercent = latest,
+                minRecentPercent = minRecent,
+                parkedDropDelta = dropDelta,
+                status = TwelveVoltHealthStatus.ALERT,
+                summary = "12V dropped $dropDelta% while parked (now $latest%). Keep an eye on ICCU/parasitic draw.",
+                shouldAlert = true,
+            )
+            latest < 80 -> TwelveVoltAnalysis(
+                latestPercent = latest,
+                minRecentPercent = minRecent,
+                parkedDropDelta = dropDelta,
+                status = TwelveVoltHealthStatus.WATCH,
+                summary = "12V is at $latest%. Slightly below ideal (80%+); monitor over the next few drives.",
+                shouldAlert = false,
+            )
+            else -> TwelveVoltAnalysis(
+                latestPercent = latest,
+                minRecentPercent = minRecent,
+                parkedDropDelta = dropDelta,
+                status = TwelveVoltHealthStatus.HEALTHY,
+                summary = "12V battery looks strong at $latest% (low of $minRecent% recently).",
+                shouldAlert = false,
+            )
+        }
+    }
+
+    fun evaluateChargeMonitor(
+        status: BluelinkStatus,
+        prev: ChargeAlertState,
+        settings: WatchdogSettings,
+    ): ChargeMonitorEvaluation {
+        // Unplugged -> reset session flags and stop background polling
+        if (!status.isPluggedIn && !status.isCharging) {
+            return ChargeMonitorEvaluation(
+                nextState = ChargeAlertState(
+                    lastWasCharging = false,
+                    lastSoc = status.soc,
+                    targetAlertSentForSession = false,
+                    faultAlertSentForSession = false,
+                ),
+                shouldKeepMonitoring = false,
+            )
+        }
+
+        val currentSocInt = status.soc.roundToInt()
+        val target = settings.chargeTargetPercent.coerceIn(50, 100)
+        var targetAlert: String? = null
+        var faultAlert: String? = null
+        var targetSent = prev.targetAlertSentForSession
+        var faultSent = prev.faultAlertSentForSession
+
+        if (settings.chargeTargetAlertEnabled && !targetSent && status.soc >= target.toDouble()) {
+            targetAlert = "Battery reached $currentSocInt% (target $target%). Unplug to avoid idle fees."
+            targetSent = true
+        }
+
+        val stoppedEarly = prev.lastWasCharging &&
+            !status.isCharging &&
+            status.isPluggedIn &&
+            status.soc < (target - 2).toDouble()
+
+        if (settings.chargeFaultAlertEnabled && !faultSent && stoppedEarly) {
+            faultAlert = "Charging stopped early at $currentSocInt% before your $target% target. Check the charger."
+            faultSent = true
+        }
+
+        val keepMonitoring = status.isCharging && !targetSent
+        return ChargeMonitorEvaluation(
+            nextState = ChargeAlertState(
+                lastWasCharging = status.isCharging,
+                lastSoc = status.soc,
+                targetAlertSentForSession = targetSent,
+                faultAlertSentForSession = faultSent,
+            ),
+            targetReachedAlert = targetAlert,
+            chargeFaultAlert = faultAlert,
+            shouldKeepMonitoring = keepMonitoring,
+        )
+    }
+
+    fun buildTripRecord(
+        id: String,
+        startedAtMs: Long,
+        endedAtMs: Long,
+        distanceMiles: Double,
+        startSoc: Double?,
+        endSoc: Double?,
+        settings: WatchdogSettings,
+        deviceName: String?,
+        pendingBluelinkSync: Boolean,
+    ): TripRecord {
+        val safeMiles = distanceMiles.coerceAtLeast(0.0)
+        val socUsed = if (startSoc != null && endSoc != null && startSoc > endSoc) {
+            startSoc - endSoc
+        } else {
+            null
+        }
+        val energyUsedKwh = socUsed?.let { (it / 100.0) * settings.batteryCapacityKwh }
+        val efficiency = if (energyUsedKwh != null && energyUsedKwh > 0.25 && safeMiles >= 0.5) {
+            (safeMiles / energyUsedKwh).coerceIn(0.8, 8.0)
+        } else {
+            null
+        }
+        val estimatedKwhForCost = energyUsedKwh ?: (safeMiles / 3.2)
+        val evCost = if (safeMiles >= 0.3) estimatedKwhForCost * settings.electricityRatePerKwh else null
+        val equivalentGasCost = if (safeMiles >= 0.3) (safeMiles / COMPARABLE_GAS_SUV_MPG) * settings.gasPricePerGallon else null
+        val savings = if (evCost != null && equivalentGasCost != null) {
+            (equivalentGasCost - evCost).coerceAtLeast(0.0)
+        } else {
+            null
+        }
+
+        return TripRecord(
+            id = id,
+            startedAtMs = startedAtMs,
+            endedAtMs = endedAtMs,
+            distanceMiles = safeMiles,
+            startSoc = startSoc,
+            endSoc = endSoc,
+            energyUsedKwh = energyUsedKwh,
+            efficiencyMiPerKwh = efficiency,
+            estimatedCostUsd = evCost,
+            gasSavingsUsd = savings,
+            deviceName = deviceName,
+            pendingBluelinkSync = pendingBluelinkSync,
+        )
+    }
+
+    fun summarizeTrips(trips: List<TripRecord>): TripSummary {
+        if (trips.isEmpty()) {
+            return TripSummary(
+                tripCount = 0,
+                totalMiles = 0.0,
+                averageMiPerKwh = null,
+                totalElectricityCostUsd = 0.0,
+                totalGasSavingsUsd = 0.0,
+            )
+        }
+        val totalMiles = trips.sumOf { it.distanceMiles }
+        val tripsWithEnergy = trips.filter { it.energyUsedKwh != null && it.energyUsedKwh > 0.2 && it.distanceMiles >= 0.5 }
+        val avgEff = if (tripsWithEnergy.isNotEmpty()) {
+            val milesSum = tripsWithEnergy.sumOf { it.distanceMiles }
+            val kwhSum = tripsWithEnergy.sumOf { it.energyUsedKwh ?: 0.0 }
+            if (kwhSum > 0.0) milesSum / kwhSum else null
+        } else {
+            null
+        }
+        return TripSummary(
+            tripCount = trips.size,
+            totalMiles = totalMiles,
+            averageMiPerKwh = avgEff,
+            totalElectricityCostUsd = trips.sumOf { it.estimatedCostUsd ?: 0.0 },
+            totalGasSavingsUsd = trips.sumOf { it.gasSavingsUsd ?: 0.0 },
+        )
+    }
+
+    fun evaluateMaintenanceItem(item: MaintenanceItem, currentOdometerMiles: Int): MaintenanceEvaluation {
+        val interval = max(item.intervalMiles, 500)
+        val baseOdo = if (item.lastCompletedOdometer > 0) {
+            item.lastCompletedOdometer
+        } else {
+            // If user hasn't marked a past service yet, align the next interval cleanly above 0
+            // e.g. at 11,000 mi with 7,500 interval -> assumes first 7,500 mi service cycle
+            if (currentOdometerMiles > interval) {
+                ((currentOdometerMiles - 1) / interval) * interval
+            } else {
+                0
+            }
+        }
+        val nextDue = baseOdo + interval
+        val remaining = nextDue - currentOdometerMiles
+        val drivenSince = (currentOdometerMiles - baseOdo).coerceAtLeast(0)
+        val progress = (drivenSince.toFloat() / interval.toFloat()).coerceIn(0f, 1f)
+        val urgency = when {
+            remaining <= 0 -> MaintenanceUrgency.OVERDUE
+            remaining <= MAINTENANCE_DUE_SOON_MILES -> MaintenanceUrgency.DUE_SOON
+            else -> MaintenanceUrgency.OK
+        }
+        return MaintenanceEvaluation(
+            item = item,
+            nextDueOdometer = nextDue,
+            milesRemaining = remaining,
+            progress = progress,
+            urgency = urgency,
+        )
+    }
+}
