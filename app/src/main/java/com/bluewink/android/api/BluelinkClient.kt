@@ -11,6 +11,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlin.math.abs
 import kotlin.math.floor
+import kotlin.math.roundToInt
 
 interface BluelinkClient {
     val isDemo: Boolean
@@ -41,6 +42,15 @@ object ApiUtils {
             floor(value * 0.621371).toInt()
         } else {
             floor(value * 1.60934).toInt()
+        }
+    }
+
+    fun convertDistanceRounded(value: Double, from: DistanceUnit, to: DistanceUnit): Int {
+        if (from == to) return value.roundToInt()
+        return if (from == DistanceUnit.KM) {
+            (value * 0.621371).roundToInt()
+        } else {
+            (value * 1.60934).roundToInt()
         }
     }
 

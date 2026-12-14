@@ -1,20 +1,28 @@
 package com.bluewink.android.insights
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.asin
 import kotlin.math.ceil
 import kotlin.math.cos
@@ -102,6 +110,11 @@ data class RoadRouteResult(
     val points: List<RouteGeoPoint>,
 )
 
+private data class SimpleHttpResponse(
+    val code: Int,
+    val body: String?,
+)
+
 /**
  * 100% Free, Zero-API-Key ABRP-style EV Route Planner powered by:
  * - Photon / Nominatim (OpenStreetMap geocoding)
@@ -132,10 +145,22 @@ object AbrpRouteEngine {
         val trimmed = query.trim()
         if (trimmed.length < 2) return@withContext emptyList()
 
-        val photonResults = runCatching { queryPhoton(trimmed, biasLat, biasLon) }.getOrNull().orEmpty()
+        val photonResults = try {
+            queryPhoton(trimmed, biasLat, biasLon)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
         if (photonResults.isNotEmpty()) return@withContext photonResults
 
-        runCatching { queryNominatim(trimmed) }.getOrNull().orEmpty()
+        try {
+            queryNominatim(trimmed)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     suspend fun planEvRoute(
@@ -183,8 +208,8 @@ object AbrpRouteEngine {
         networkFilter: ChargerNetworkFilter,
         chargerResolver: suspend (Double, Double, ChargerNetworkFilter, ChargerSpeedTier) -> ChargerCandidate?,
     ): AbrpRoutePlan {
-        val totalDistance = roadRoute.distanceMiles.coerceAtLeast(0.5)
-        val totalDriveMins = roadRoute.durationMinutes.coerceAtLeast(1)
+        val baseRoadDistance = roadRoute.distanceMiles.coerceAtLeast(0.5)
+        val baseRoadDriveMins = roadRoute.durationMinutes.coerceAtLeast(1)
         val buffer = arrivalBufferPercent.coerceIn(5, 35).toDouble()
         val maxChargeTarget = chargeToPercent.coerceIn((buffer + 15.0).toInt(), 95).toDouble()
         val effectiveMiPerKwh = speed.baseMiPerKwh * weather.multiplier
@@ -194,37 +219,44 @@ object AbrpRouteEngine {
         var warning: String? = null
         var soc = startSocPercent.coerceIn(0.0, 100.0)
         var milesCovered = 0.0
+        var totalDetourMiles = 0.0
+        var pendingReturnDetourMiles = 0.0
 
         if (milesPerSocPercent <= 0.05) {
             return AbrpRoutePlan(
                 origin = origin,
                 destination = destination,
-                totalDistanceMiles = totalDistance,
-                driveMinutes = totalDriveMins,
+                totalDistanceMiles = baseRoadDistance,
+                driveMinutes = baseRoadDriveMins,
                 chargeMinutes = 0,
-                totalMinutes = totalDriveMins,
+                totalMinutes = baseRoadDriveMins,
                 startSocPercent = startSocPercent.roundToInt(),
                 arrivalSocPercent = 0,
                 effectiveMiPerKwh = effectiveMiPerKwh,
                 routePolyline = decimatePolyline(roadRoute.points, 320),
                 stops = emptyList(),
-                finalLegMiles = totalDistance.roundToInt(),
-                finalLegMinutes = totalDriveMins,
+                finalLegMiles = baseRoadDistance.roundToInt(),
+                finalLegMinutes = baseRoadDriveMins,
                 warningMessage = "Battery efficiency or capacity is too low to compute a route.",
                 googleMapsMultiStopUrl = buildGoogleMapsRouteUrl(origin, destination, emptyList()),
             )
         }
 
-        // Immediate charging stop near origin if starting below arrival buffer
+        // Immediate charging stop near origin if starting at or below arrival buffer
         if (soc <= buffer) {
-            val neededForAll = buffer + (totalDistance / milesPerSocPercent) + 3.0
+            val neededForAll = buffer + (baseRoadDistance / milesPerSocPercent) + 3.0
             val targetSoc = min(maxChargeTarget, max(soc + 15.0, neededForAll)).coerceAtMost(95.0)
-            val station = runCatching {
+            val station = try {
                 chargerResolver(origin.latitude, origin.longitude, networkFilter, preferredChargerTier)
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
             val tierForStop = chargerTierForCandidate(station, preferredChargerTier)
-            val energyAdded = ((targetSoc - soc) / 100.0) * batteryCapacityKwh
+            val energyAdded = ((targetSoc - soc).coerceAtLeast(0.0) / 100.0) * batteryCapacityKwh
             val chargeMins = EvJourneyPlanner.estimateChargeMinutes(soc, targetSoc, batteryCapacityKwh, tierForStop)
+            val detour = station?.let { haversineMiles(origin.latitude, origin.longitude, it.latitude, it.longitude) } ?: 0.0
             stops.add(
                 RealChargingStop(
                     stopNumber = 1,
@@ -235,7 +267,7 @@ object AbrpRouteEngine {
                     longitude = station?.longitude ?: origin.longitude,
                     powerKw = station?.powerKw ?: defaultKwForTier(preferredChargerTier),
                     stallCount = station?.stallCount,
-                    detourMiles = station?.let { haversineMiles(origin.latitude, origin.longitude, it.latitude, it.longitude) } ?: 0.0,
+                    detourMiles = detour,
                     atRouteMile = 0,
                     legDistanceMiles = 0,
                     legDriveMinutes = 0,
@@ -252,43 +284,65 @@ object AbrpRouteEngine {
 
         val maxStopsGuard = 10
         var lastStopMile = 0.0
-        while (milesCovered < totalDistance - 0.5 && stops.size < maxStopsGuard) {
-            val remainingMiles = totalDistance - milesCovered
+        while (milesCovered < baseRoadDistance - 0.5 && stops.size < maxStopsGuard) {
+            val remainingRoadMiles = baseRoadDistance - milesCovered
+            val remainingWithReturn = remainingRoadMiles + pendingReturnDetourMiles
             val safeRangeMiles = (soc - buffer).coerceAtLeast(0.0) * milesPerSocPercent
 
-            if (safeRangeMiles >= remainingMiles) {
-                soc -= (remainingMiles / milesPerSocPercent)
-                milesCovered = totalDistance
+            if (safeRangeMiles >= remainingWithReturn) {
+                soc -= (remainingWithReturn / milesPerSocPercent)
+                milesCovered = baseRoadDistance
                 break
             }
 
-            // Target a slight safety cushion (+3% SoC) before the hard buffer so highway exit detours stay safe
-            val cushionRangeMiles = (soc - (buffer + 3.0)).coerceAtLeast(10.0) * milesPerSocPercent
-            val targetLegMiles = min(
-                min(safeRangeMiles, cushionRangeMiles).coerceAtLeast(10.0),
-                remainingMiles,
-            )
-            val stopMile = (milesCovered + targetLegMiles).coerceAtMost(totalDistance - 5.0)
+            // If the remaining stretch is very short (< 6 mi) and reachable before hitting 0%,
+            // complete it directly with a low-arrival-buffer warning instead of failing.
+            if (remainingRoadMiles <= 6.0) {
+                val rawArrival = soc - (remainingWithReturn / milesPerSocPercent)
+                soc = rawArrival.coerceAtLeast(0.0)
+                milesCovered = baseRoadDistance
+                if (rawArrival < buffer) {
+                    warning = "Short final stretch arrives below your ${buffer.toInt()}% buffer — consider a brief top-up."
+                }
+                break
+            }
+
+            // Target a 3% SoC cushion above buffer for highway exit detours, strictly <= safeRangeMiles
+            val cushionRangeMiles = ((soc - (buffer + 3.0)) * milesPerSocPercent).coerceAtLeast(0.0)
+            val usableHighwayMiles = (min(safeRangeMiles, if (cushionRangeMiles > 5.0) cushionRangeMiles else safeRangeMiles) - pendingReturnDetourMiles)
+                .coerceAtLeast(0.0)
+            val targetLegMiles = min(usableHighwayMiles, remainingRoadMiles - 2.0)
+
+            val stopMile = (milesCovered + targetLegMiles).coerceAtMost(baseRoadDistance - 2.0)
             if (stopMile <= milesCovered + 1.0) {
                 warning = "Battery range per leg is too short for this route. Lower your arrival buffer or raise charge target."
                 break
             }
 
             val routeCoord = interpolatePointAtMile(roadRoute.points, stopMile)
-            val station = runCatching {
+            val station = try {
                 chargerResolver(routeCoord.latitude, routeCoord.longitude, networkFilter, preferredChargerTier)
-            }.getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
 
             val detourMiles = station?.let {
                 haversineMiles(routeCoord.latitude, routeCoord.longitude, it.latitude, it.longitude)
             } ?: 0.0
-            val actualLegMiles = (stopMile - lastStopMile) + detourMiles
-            val arriveSoc = (soc - (actualLegMiles / milesPerSocPercent)).coerceIn(3.0, 99.0)
+            val actualLegMiles = (stopMile - lastStopMile) + pendingReturnDetourMiles + detourMiles
+            val rawArriveSoc = soc - (actualLegMiles / milesPerSocPercent)
+            if (rawArriveSoc < 3.0 && warning == null) {
+                warning = "Stop ${stops.size + 1} is off-route (${String.format(Locale.US, "%.1f", detourMiles)} mi detour) and arrives very low — reduce speed or add an earlier stop."
+            }
+            val arriveSoc = rawArriveSoc.coerceIn(0.0, 99.0)
 
-            val remainingAfterStop = (totalDistance - stopMile).coerceAtLeast(0.0)
+            val remainingAfterStop = (baseRoadDistance - stopMile).coerceAtLeast(0.0)
             val socNeededForRest = buffer + ((remainingAfterStop + detourMiles) / milesPerSocPercent) + 4.0
+            val minDepart = min(arriveSoc + 10.0, maxChargeTarget)
             val departSoc = if (socNeededForRest <= maxChargeTarget) {
-                socNeededForRest.coerceIn(arriveSoc + 10.0, maxChargeTarget)
+                socNeededForRest.coerceIn(minDepart, maxChargeTarget)
             } else {
                 maxChargeTarget
             }
@@ -296,12 +350,12 @@ object AbrpRouteEngine {
             val tierForStop = chargerTierForCandidate(station, preferredChargerTier)
             val energyAdded = ((departSoc - arriveSoc).coerceAtLeast(0.0) / 100.0) * batteryCapacityKwh
             val chargeMins = EvJourneyPlanner.estimateChargeMinutes(arriveSoc, departSoc, batteryCapacityKwh, tierForStop)
-            val legDriveMins = ceil((actualLegMiles / totalDistance) * totalDriveMins).toInt().coerceAtLeast(5)
+            val legDriveMins = ceil((actualLegMiles / baseRoadDistance) * baseRoadDriveMins).toInt().coerceAtLeast(5)
 
             stops.add(
                 RealChargingStop(
                     stopNumber = stops.size + 1,
-                    stationName = station?.name ?: "Highway DC Fast Zone (Mile ${stopMile.roundToInt()})",
+                    stationName = station?.name ?: "Highway DC Fast Zone",
                     network = station?.network ?: "Tap Maps to pick station",
                     addressHint = station?.addressHint?.ifBlank {
                         String.format(Locale.US, "%.3f, %.3f", routeCoord.latitude, routeCoord.longitude)
@@ -322,23 +376,41 @@ object AbrpRouteEngine {
                 ),
             )
 
+            totalDetourMiles += detourMiles * 2.0
+            pendingReturnDetourMiles = detourMiles
             milesCovered = stopMile
             lastStopMile = stopMile
             soc = departSoc
         }
 
-        val finalLegMiles = (totalDistance - lastStopMile).coerceAtLeast(0.0)
+        // If loop terminated early (e.g. > maxStopsGuard), deduct remaining stretch accurately and warn
+        if (milesCovered < baseRoadDistance - 0.5) {
+            val uncovered = (baseRoadDistance - milesCovered) + pendingReturnDetourMiles
+            soc = (soc - (uncovered / milesPerSocPercent)).coerceAtLeast(0.0)
+            if (warning == null) {
+                warning = "Route exceeds the $maxStopsGuard-stop limit — split into shorter legs for full stop details."
+            }
+        }
+
+        val totalDistanceWithDetours = baseRoadDistance + totalDetourMiles
+        val detourDriveMins = if (totalDetourMiles > 0.1) {
+            ceil((totalDetourMiles / 35.0) * 60.0).toInt()
+        } else {
+            0
+        }
+        val totalDriveMins = baseRoadDriveMins + detourDriveMins
+        val finalLegMiles = (baseRoadDistance - lastStopMile).coerceAtLeast(0.0) + pendingReturnDetourMiles
         val finalLegMinutes = if (stops.isEmpty()) {
             totalDriveMins
         } else {
-            ceil((finalLegMiles / totalDistance) * totalDriveMins).toInt().coerceAtLeast(1)
+            ceil((finalLegMiles / totalDistanceWithDetours) * totalDriveMins).toInt().coerceAtLeast(1)
         }
         val totalChargeMinutes = stops.sumOf { it.chargeMinutes }
 
         return AbrpRoutePlan(
             origin = origin,
             destination = destination,
-            totalDistanceMiles = totalDistance,
+            totalDistanceMiles = totalDistanceWithDetours,
             driveMinutes = totalDriveMins,
             chargeMinutes = totalChargeMinutes,
             totalMinutes = totalDriveMins + totalChargeMinutes,
@@ -376,20 +448,23 @@ object AbrpRouteEngine {
         targetLon: Double,
         networkFilter: ChargerNetworkFilter,
         preferredTier: ChargerSpeedTier,
+        requireExactNetwork: Boolean = false,
     ): ChargerCandidate? {
         val dcCandidates = candidates.filter { it.isDcFast }
         if (dcCandidates.isEmpty()) return null
 
-        val matchingNetwork = if (networkFilter == ChargerNetworkFilter.ANY_FAST) {
+        val pool = if (networkFilter == ChargerNetworkFilter.ANY_FAST) {
             dcCandidates
         } else {
-            dcCandidates.filter { cand ->
+            val matched = dcCandidates.filter { cand ->
                 val hay = "${cand.network} ${cand.name}".lowercase(Locale.US)
                 networkFilter.keywords.any { kw -> hay.contains(kw) }
-            }.ifEmpty { dcCandidates }
+            }
+            if (requireExactNetwork) matched else matched.ifEmpty { dcCandidates }
         }
+        if (pool.isEmpty()) return null
 
-        return matchingNetwork.maxByOrNull { cand ->
+        return pool.maxByOrNull { cand ->
             val detour = haversineMiles(targetLat, targetLon, cand.latitude, cand.longitude)
             var score = 0.0
             // Strong preference for minimal highway detour
@@ -467,7 +542,7 @@ object AbrpRouteEngine {
         ChargerSpeedTier.TESLA_400V -> 97
     }
 
-    private fun queryPhoton(query: String, biasLat: Double?, biasLon: Double?): List<PlaceSuggestion> {
+    private suspend fun queryPhoton(query: String, biasLat: Double?, biasLon: Double?): List<PlaceSuggestion> {
         val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
         val bias = if (biasLat != null && biasLon != null) {
             String.format(Locale.US, "&lat=%.4f&lon=%.4f", biasLat, biasLon)
@@ -475,8 +550,9 @@ object AbrpRouteEngine {
             ""
         }
         val url = "https://photon.komoot.io/api/?q=$encoded&limit=6&lang=en$bias"
-        val body = executeGet(url) ?: return emptyList()
-        val root = json.parseToJsonElement(body) as? JsonObject ?: return emptyList()
+        val resp = executeGet(url)
+        if (resp.code !in 200..299 || resp.body.isNullOrBlank()) return emptyList()
+        val root = json.parseToJsonElement(resp.body) as? JsonObject ?: return emptyList()
         val features = root["features"] as? JsonArray ?: return emptyList()
 
         return features.mapNotNull { elem ->
@@ -504,11 +580,12 @@ object AbrpRouteEngine {
         }.distinctBy { "${it.displayName}|${it.subtitle}" }
     }
 
-    private fun queryNominatim(query: String): List<PlaceSuggestion> {
+    private suspend fun queryNominatim(query: String): List<PlaceSuggestion> {
         val encoded = URLEncoder.encode(query, StandardCharsets.UTF_8.name())
         val url = "https://nominatim.openstreetmap.org/search?format=json&limit=6&addressdetails=1&q=$encoded"
-        val body = executeGet(url) ?: return emptyList()
-        val arr = json.parseToJsonElement(body) as? JsonArray ?: return emptyList()
+        val resp = executeGet(url)
+        if (resp.code !in 200..299 || resp.body.isNullOrBlank()) return emptyList()
+        val arr = json.parseToJsonElement(resp.body) as? JsonArray ?: return emptyList()
 
         return arr.mapNotNull { elem ->
             val obj = elem as? JsonObject ?: return@mapNotNull null
@@ -527,7 +604,7 @@ object AbrpRouteEngine {
         }
     }
 
-    private fun fetchOsrmRoute(origin: PlaceSuggestion, destination: PlaceSuggestion): RoadRouteResult {
+    private suspend fun fetchOsrmRoute(origin: PlaceSuggestion, destination: PlaceSuggestion): RoadRouteResult {
         val url = String.format(
             Locale.US,
             "https://router.project-osrm.org/route/v1/driving/%.5f,%.5f;%.5f,%.5f?overview=full&geometries=geojson&steps=false",
@@ -536,10 +613,25 @@ object AbrpRouteEngine {
             destination.longitude,
             destination.latitude,
         )
-        val body = executeGet(url)
-            ?: throw IllegalStateException("Could not reach the free road routing server. Check internet connection or switch to Offline Distance Mode.")
-        val root = json.parseToJsonElement(body) as? JsonObject
-            ?: throw IllegalStateException("Unexpected response from routing server.")
+        val resp = try {
+            executeGet(url)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            throw IllegalStateException("Could not reach the free road routing server. Check internet connection or use Offline Mode.")
+        }
+
+        val root = resp.body?.let { body ->
+            runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+        }
+        val osrmCode = root?.str("code")
+        if (resp.code == 400 || osrmCode == "NoRoute" || osrmCode == "NoSegment") {
+            throw IllegalStateException("No driving route found between these two locations.")
+        }
+        if (resp.code !in 200..299 || root == null) {
+            throw IllegalStateException("Free road routing server is temporarily busy (HTTP ${resp.code}). Try again or use Offline Mode.")
+        }
+
         val routes = root["routes"] as? JsonArray
         val first = routes?.firstOrNull() as? JsonObject
             ?: throw IllegalStateException("No driving route found between these two locations.")
@@ -580,40 +672,80 @@ object AbrpRouteEngine {
         )
     }
 
-    private fun findRealFastChargerNear(
+    private suspend fun findRealFastChargerNear(
         lat: Double,
         lon: Double,
         networkFilter: ChargerNetworkFilter,
         preferredTier: ChargerSpeedTier,
     ): ChargerCandidate? {
+        var fallbackCandidate: ChargerCandidate? = null
         for (radiusMeters in listOf(16_000, 32_000)) {
             val candidates = queryOverpassChargers(lat, lon, radiusMeters)
-            val best = rankChargerCandidates(candidates, lat, lon, networkFilter, preferredTier)
-            if (best != null) return best
+            if (networkFilter != ChargerNetworkFilter.ANY_FAST) {
+                val exactMatch = rankChargerCandidates(
+                    candidates = candidates,
+                    targetLat = lat,
+                    targetLon = lon,
+                    networkFilter = networkFilter,
+                    preferredTier = preferredTier,
+                    requireExactNetwork = true,
+                )
+                if (exactMatch != null) return exactMatch
+                if (fallbackCandidate == null) {
+                    fallbackCandidate = rankChargerCandidates(
+                        candidates = candidates,
+                        targetLat = lat,
+                        targetLon = lon,
+                        networkFilter = ChargerNetworkFilter.ANY_FAST,
+                        preferredTier = preferredTier,
+                    )
+                }
+            } else {
+                val best = rankChargerCandidates(
+                    candidates = candidates,
+                    targetLat = lat,
+                    targetLon = lon,
+                    networkFilter = ChargerNetworkFilter.ANY_FAST,
+                    preferredTier = preferredTier,
+                )
+                if (best != null) return best
+            }
         }
-        return null
+        return fallbackCandidate
     }
 
-    private fun queryOverpassChargers(lat: Double, lon: Double, radiusMeters: Int): List<ChargerCandidate> {
-        val overpassQuery = String.format(
-            Locale.US,
-            """[out:json][timeout:12];(node["amenity"="charging_station"](around:%d,%.5f,%.5f);way["amenity"="charging_station"](around:%d,%.5f,%.5f););out center tags 45;""",
-            radiusMeters,
-            lat,
-            lon,
-            radiusMeters,
-            lat,
-            lon,
-        )
+    private suspend fun queryOverpassChargers(lat: Double, lon: Double, radiusMeters: Int): List<ChargerCandidate> {
+        // Filter directly for DC fast sockets or known DC fast networks so urban L2 AC stations never crowd out results
+        val loc = String.format(Locale.US, "around:%d,%.5f,%.5f", radiusMeters, lat, lon)
+        val overpassQuery = buildString {
+            append("[out:json][timeout:12];(")
+            append("""nwr["amenity"="charging_station"]["socket:type1_combo"]($loc);""")
+            append("""nwr["amenity"="charging_station"]["socket:ccs"]($loc);""")
+            append("""nwr["amenity"="charging_station"]["socket:type2_combo"]($loc);""")
+            append("""nwr["amenity"="charging_station"]["socket:tesla_supercharger"]($loc);""")
+            append("""nwr["amenity"="charging_station"]["socket:tesla_supercharger_ccs"]($loc);""")
+            append("""nwr["amenity"="charging_station"]["socket:nacs"]($loc);""")
+            append("""nwr["amenity"="charging_station"]["socket:chademo"]($loc);""")
+            append("""nwr["amenity"="charging_station"]["brand"~"Electrify America|EVgo|Tesla|IONNA|Rivian|Francis",i]($loc);""")
+            append("""nwr["amenity"="charging_station"]["network"~"Electrify America|EVgo|Tesla|IONNA|Rivian|Francis",i]($loc);""")
+            append(");out center tags 150;")
+        }
         val endpoints = listOf(
             "https://overpass-api.de/api/interpreter",
             "https://overpass.kumi.systems/api/interpreter",
         )
         var responseBody: String? = null
+        val encodedForm = "data=" + URLEncoder.encode(overpassQuery, StandardCharsets.UTF_8.name())
         for (endpoint in endpoints) {
-            val body = runCatching { executePostForm(endpoint, "data=" + URLEncoder.encode(overpassQuery, StandardCharsets.UTF_8.name())) }.getOrNull()
-            if (!body.isNullOrBlank()) {
-                responseBody = body
+            val resp = try {
+                executePostForm(endpoint, encodedForm)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            if (resp != null && resp.code in 200..299 && !resp.body.isNullOrBlank()) {
+                responseBody = resp.body
                 break
             }
         }
@@ -639,37 +771,46 @@ object AbrpRouteEngine {
 
         val hasCcs = tags.containsKey("socket:type1_combo") || tags.containsKey("socket:ccs") ||
             tags.containsKey("socket:type2_combo")
-        val hasNacs = tags.containsKey("socket:nacs") || tags.containsKey("socket:tesla_supercharger") ||
+        val hasSuperchargerSocket = tags.containsKey("socket:tesla_supercharger") ||
             tags.containsKey("socket:tesla_supercharger_ccs")
+        val hasNacs = tags.containsKey("socket:nacs") || hasSuperchargerSocket
         val hasChademo = tags.containsKey("socket:chademo")
 
         val parsedKw = listOfNotNull(
             parsePowerKw(tags.str("socket:type1_combo:output")),
             parsePowerKw(tags.str("socket:ccs:output")),
+            parsePowerKw(tags.str("socket:type2_combo:output")),
             parsePowerKw(tags.str("socket:nacs:output")),
             parsePowerKw(tags.str("socket:tesla_supercharger:output")),
+            parsePowerKw(tags.str("socket:tesla_supercharger_ccs:output")),
             parsePowerKw(tags.str("maxpower")),
             parsePowerKw(tags.str("output")),
         ).maxOrNull()
 
-        val isTesla = combined.contains("tesla") && (combined.contains("supercharger") || hasNacs || (parsedKw ?: 0) >= 50)
+        // Explicit slow AC power (< 40 kW) is NEVER a DC fast charger (rejects Tesla Destination L2 / J1772 / slow NACS)
+        if (parsedKw != null && parsedKw < 40) return null
+        if (combined.contains("destination") && !combined.contains("supercharger") && (parsedKw ?: 0) < 50) return null
+
+        val isTeslaSupercharger = combined.contains("tesla") && (
+            combined.contains("supercharger") || hasSuperchargerSocket || (parsedKw ?: 0) >= 50
+            )
         val isKnownFastNetwork = combined.contains("electrify america") ||
             combined.contains("evgo") ||
             combined.contains("ionna") ||
             combined.contains("rivian adventure") ||
             combined.contains("francis energy") ||
-            isTesla
+            isTeslaSupercharger
 
         val inferredKw = parsedKw ?: when {
             combined.contains("electrify america") || combined.contains("ionna") -> 350
-            isTesla -> 250
+            isTeslaSupercharger -> 250
             combined.contains("evgo") || combined.contains("rivian") -> 200
-            hasCcs || hasNacs -> 150
+            hasCcs || hasSuperchargerSocket -> 150
             hasChademo -> 50
             else -> 0
         }
 
-        val isDcFast = inferredKw >= 50 || hasCcs || hasNacs || isKnownFastNetwork
+        val isDcFast = inferredKw >= 45 || hasCcs || hasSuperchargerSocket || isKnownFastNetwork
         if (!isDcFast) return null
 
         val stalls = tags.str("capacity")?.toIntOrNull()
@@ -685,55 +826,74 @@ object AbrpRouteEngine {
 
         return ChargerCandidate(
             name = name,
-            network = brand.ifBlank { if (isTesla) "Tesla Supercharger" else "DC Fast Charging" },
+            network = brand.ifBlank { if (isTeslaSupercharger) "Tesla Supercharger" else "DC Fast Charging" },
             addressHint = addrParts.joinToString(", "),
             latitude = lat,
             longitude = lon,
-            powerKw = if (isTesla) 97 else inferredKw.coerceAtLeast(50),
+            powerKw = if (isTeslaSupercharger) 97 else inferredKw.coerceAtLeast(50),
             stallCount = stalls,
             isDcFast = true,
-            isTesla400v = isTesla,
+            isTesla400v = isTeslaSupercharger,
         )
     }
 
     internal fun parsePowerKw(raw: String?): Int? {
         if (raw.isNullOrBlank()) return null
-        val match = Regex("(\\d+(?:\\.\\d+)?)").find(raw) ?: return null
-        val num = match.groupValues[1].toDoubleOrNull() ?: return null
-        val lower = raw.lowercase(Locale.US)
-        return when {
-            lower.contains("kw") -> num.roundToInt()
-            lower.contains("w") && num >= 10_000 -> (num / 1000.0).roundToInt()
-            num >= 20 -> num.roundToInt()
-            else -> null
+        val segments = raw.split(Regex("[;,/]"))
+        val values = segments.mapNotNull { seg ->
+            val trimmed = seg.trim()
+            val match = Regex("(\\d+(?:\\.\\d+)?)").find(trimmed) ?: return@mapNotNull null
+            val num = match.groupValues[1].toDoubleOrNull() ?: return@mapNotNull null
+            val lower = trimmed.lowercase(Locale.US)
+            when {
+                lower.contains("kw") -> num.roundToInt()
+                lower.contains("w") && num >= 1_000 -> (num / 1000.0).roundToInt()
+                num >= 1 -> num.roundToInt()
+                else -> null
+            }
         }
+        return values.maxOrNull()
     }
 
-    private fun executeGet(url: String): String? {
+    private suspend fun executeGet(url: String): SimpleHttpResponse {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/json")
             .get()
             .build()
-        return httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            resp.body?.string()
-        }
+        return awaitCall(req)
     }
 
-    private fun executePostForm(url: String, formBody: String): String? {
+    private suspend fun executePostForm(url: String, formBody: String): SimpleHttpResponse {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", USER_AGENT)
             .header("Accept", "application/json")
             .post(formBody.toRequestBody("application/x-www-form-urlencoded; charset=utf-8".toMediaType()))
             .build()
-        return httpClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            resp.body?.string()
-        }
+        return awaitCall(req)
     }
+
+    private suspend fun awaitCall(req: Request): SimpleHttpResponse =
+        suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(req)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { resp ->
+                        val body = runCatching { resp.body?.string() }.getOrNull()
+                        if (cont.isActive) {
+                            cont.resume(SimpleHttpResponse(resp.code, body))
+                        }
+                    }
+                }
+            })
+        }
 
     private fun JsonObject.str(key: String): String? =
         (this[key] as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() && it != "null" }

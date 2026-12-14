@@ -59,6 +59,7 @@ import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
 import org.osmdroid.views.overlay.TilesOverlay
+import org.osmdroid.views.overlay.infowindow.InfoWindow
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
@@ -100,6 +101,8 @@ fun RoutePlannerMapCard(
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             minZoomLevel = 4.0
             maxZoomLevel = 18.0
+            controller.setZoom(9.0)
+            controller.setCenter(GeoPoint(plan.origin.latitude, plan.origin.longitude))
             setOnTouchListener { v, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
@@ -114,6 +117,7 @@ fun RoutePlannerMapCard(
         }
     }
 
+    // Lifecycle resume/pause tied to lifecycleOwner (no manual duplicate onResume)
     DisposableEffect(lifecycleOwner, mapView) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -123,10 +127,18 @@ fun RoutePlannerMapCard(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        mapView.onResume()
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             mapView.onPause()
+        }
+    }
+
+    // Separate detach effect keyed ONLY on mapView so lifecycleOwner churn never detaches an active MapView
+    DisposableEffect(mapView) {
+        onDispose {
+            runCatching { InfoWindow.closeAllInfoWindowsOn(mapView) }
+            mapView.overlays.toList().forEach { runCatching { it.onDetach(mapView) } }
+            mapView.overlays.clear()
             mapView.onDetach()
         }
     }
@@ -138,7 +150,41 @@ fun RoutePlannerMapCard(
         mapView.invalidate()
     }
 
-    LaunchedEffect(plan, primaryArgb, fitTrigger) {
+    val routeBoundingBox = remember(plan) {
+        val allPts = buildList {
+            plan.routePolyline.forEach { add(GeoPoint(it.latitude, it.longitude)) }
+            add(GeoPoint(plan.origin.latitude, plan.origin.longitude))
+            add(GeoPoint(plan.destination.latitude, plan.destination.longitude))
+            plan.stops.forEach { add(GeoPoint(it.latitude, it.longitude)) }
+        }
+        if (allPts.isEmpty()) {
+            null
+        } else {
+            var north = -90.0
+            var south = 90.0
+            var east = -180.0
+            var west = 180.0
+            allPts.forEach { pt ->
+                north = max(north, pt.latitude)
+                south = min(south, pt.latitude)
+                east = max(east, pt.longitude)
+                west = min(west, pt.longitude)
+            }
+            val latPad = max((north - south) * 0.16, 0.03)
+            val lonPad = max((east - west) * 0.16, 0.03)
+            BoundingBox(
+                (north + latPad).coerceAtMost(85.0),
+                (east + lonPad).coerceAtMost(180.0),
+                (south - latPad).coerceAtLeast(-85.0),
+                (west - lonPad).coerceAtLeast(-180.0),
+            )
+        }
+    }
+
+    // Rebuild overlays ONLY when plan or theme primary color changes (NOT on Fit Route taps)
+    LaunchedEffect(plan, primaryArgb) {
+        runCatching { InfoWindow.closeAllInfoWindowsOn(mapView) }
+        mapView.overlays.toList().forEach { runCatching { it.onDetach(mapView) } }
         mapView.overlays.clear()
 
         val geoPoints = plan.routePolyline.map { GeoPoint(it.latitude, it.longitude) }
@@ -171,7 +217,7 @@ fun RoutePlannerMapCard(
         }
         mapView.overlays.add(startMarker)
 
-        // Numbered charging stop markers (amber/orange lightning badges)
+        // Numbered charging stop markers (amber badges)
         plan.stops.forEach { stop ->
             val stopMarker = Marker(mapView).apply {
                 position = GeoPoint(stop.latitude, stop.longitude)
@@ -192,38 +238,30 @@ fun RoutePlannerMapCard(
             icon = createRouteBadgeDrawable(appContext, "B", primaryArgb)
         }
         mapView.overlays.add(destMarker)
-
-        // Fit camera bounds to full route + charger pins
-        val allPts = buildList {
-            addAll(geoPoints)
-            add(GeoPoint(plan.origin.latitude, plan.origin.longitude))
-            add(GeoPoint(plan.destination.latitude, plan.destination.longitude))
-            plan.stops.forEach { add(GeoPoint(it.latitude, it.longitude)) }
-        }
-        if (allPts.isNotEmpty()) {
-            var north = -90.0
-            var south = 90.0
-            var east = -180.0
-            var west = 180.0
-            allPts.forEach { pt ->
-                north = max(north, pt.latitude)
-                south = min(south, pt.latitude)
-                east = max(east, pt.longitude)
-                west = min(west, pt.longitude)
-            }
-            val latPad = max((north - south) * 0.18, 0.04)
-            val lonPad = max((east - west) * 0.18, 0.04)
-            val box = BoundingBox(
-                (north + latPad).coerceAtMost(85.0),
-                (east + lonPad).coerceAtMost(180.0),
-                (south - latPad).coerceAtLeast(-85.0),
-                (west - lonPad).coerceAtLeast(-180.0),
-            )
-            mapView.post {
-                runCatching { mapView.zoomToBoundingBox(box, true, 48) }
-            }
-        }
         mapView.invalidate()
+    }
+
+    // Fit camera safely AFTER first layout (guards against width == 0 race on initial render)
+    LaunchedEffect(routeBoundingBox, fitTrigger) {
+        val box = routeBoundingBox ?: return@LaunchedEffect
+        val density = appContext.resources.displayMetrics.density
+        val padPx = (36 * density).toInt()
+        val applyFit = {
+            if (mapView.width > padPx * 2 && mapView.height > padPx * 2) {
+                runCatching { mapView.zoomToBoundingBox(box, fitTrigger > 0, padPx) }
+            }
+        }
+        if (mapView.isLayoutOccurred && mapView.width > 0 && mapView.height > 0) {
+            applyFit()
+        } else {
+            val listener = object : MapView.OnFirstLayoutListener {
+                override fun onFirstLayout(v: android.view.View?, left: Int, top: Int, right: Int, bottom: Int) {
+                    mapView.removeOnFirstLayoutListener(this)
+                    mapView.post { applyFit() }
+                }
+            }
+            mapView.addOnFirstLayoutListener(listener)
+        }
     }
 
     Surface(

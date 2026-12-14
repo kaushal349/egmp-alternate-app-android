@@ -261,14 +261,18 @@ fun BluewinkApp(
                     onMarkMaintenanceDone = { id, odo -> viewModel.markMaintenanceCompleted(id, odo) },
                     onAddManualTrip = { dist, startSoc, endSoc -> viewModel.addManualTrip(dist, startSoc, endSoc) },
                     onClearTrips = { viewModel.clearTripHistory() },
-                    onSearchOrigin = { viewModel.searchOriginPlaces(it) },
-                    onSearchDestination = { viewModel.searchDestinationPlaces(it) },
+                    onUpdateOriginQuery = { viewModel.updatePlannerOriginQuery(it) },
+                    onSelectOrigin = { viewModel.selectPlannerOrigin(it) },
+                    onUpdateDestinationQuery = { viewModel.updatePlannerDestinationQuery(it) },
+                    onSelectDestination = { viewModel.selectPlannerDestination(it) },
+                    onSwapEndpoints = { viewModel.swapPlannerEndpoints() },
                     onClearOriginSuggestions = { viewModel.clearOriginSuggestions() },
                     onClearDestinationSuggestions = { viewModel.clearDestinationSuggestions() },
                     onUseCurrentLocationOrigin = { viewModel.useCurrentLocationAsOrigin() },
-                    onPlanAbrpRoute = { selOrigin, originQ, selDest, destQ, soc, buf, chargeTo, spd, wth, tier, net ->
-                        viewModel.planAbrpRoute(selOrigin, originQ, selDest, destQ, soc, buf, chargeTo, spd, wth, tier, net)
+                    onUpdatePlannerParams = { soc, spd, wth, tier, net, buf, chg, offlineMi ->
+                        viewModel.updatePlannerParams(soc, spd, wth, tier, net, buf, chg, offlineMi)
                     },
+                    onPlanAbrpRoute = { viewModel.planAbrpRoute() },
                     onClearRoutePlan = { viewModel.clearRoutePlan() },
                 )
             }

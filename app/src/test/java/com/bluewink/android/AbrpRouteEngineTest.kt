@@ -1,5 +1,6 @@
 package com.bluewink.android
 
+import com.bluewink.android.api.ApiUtils
 import com.bluewink.android.insights.AbrpRouteEngine
 import com.bluewink.android.insights.ChargerCandidate
 import com.bluewink.android.insights.ChargerNetworkFilter
@@ -9,10 +10,14 @@ import com.bluewink.android.insights.PlaceSuggestion
 import com.bluewink.android.insights.RoadRouteResult
 import com.bluewink.android.insights.RouteGeoPoint
 import com.bluewink.android.insights.WeatherCondition
+import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.TempUnit
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,15 +32,51 @@ class AbrpRouteEngineTest {
     }
 
     @Test
-    fun parsesPowerKwFormats() {
+    fun roundedDistanceConversionDoesNotDriftOnToggles() {
+        val km = ApiUtils.convertDistanceRounded(220.0, DistanceUnit.MI, DistanceUnit.KM)
+        val backToMi = ApiUtils.convertDistanceRounded(km.toDouble(), DistanceUnit.KM, DistanceUnit.MI)
+        assertEquals(354, km)
+        assertEquals(220, backToMi)
+    }
+
+    @Test
+    fun parsesSingleAndSemicolonPowerKwFormats() {
         assertEquals(350, AbrpRouteEngine.parsePowerKw("350 kW"))
         assertEquals(150, AbrpRouteEngine.parsePowerKw("150000 W"))
-        assertEquals(250, AbrpRouteEngine.parsePowerKw("250"))
+        assertEquals(350, AbrpRouteEngine.parsePowerKw("50 kW; 150 kW; 350 kW"))
+        assertEquals(350, AbrpRouteEngine.parsePowerKw("150;350"))
+        assertEquals(11, AbrpRouteEngine.parsePowerKw("11 kW"))
         assertEquals(null, AbrpRouteEngine.parsePowerKw(""))
     }
 
     @Test
-    fun ranks800vChargersHigherForIoniq5AndHonorsNetworkFilter() {
+    fun rejectsSlowTeslaDestinationAcChargerButAcceptsSupercharger() {
+        val destAcTags = JsonObject(
+            mapOf(
+                "brand" to JsonPrimitive("Tesla"),
+                "name" to JsonPrimitive("Tesla Destination Charger - Hotel"),
+                "socket:nacs" to JsonPrimitive("4"),
+                "socket:nacs:output" to JsonPrimitive("11 kW"),
+            ),
+        )
+        assertNull(AbrpRouteEngine.parseOsmChargerCandidate(37.0, -122.0, destAcTags))
+
+        val superchargerTags = JsonObject(
+            mapOf(
+                "brand" to JsonPrimitive("Tesla"),
+                "name" to JsonPrimitive("Tesla Supercharger"),
+                "socket:tesla_supercharger" to JsonPrimitive("16"),
+                "socket:tesla_supercharger:output" to JsonPrimitive("250 kW"),
+            ),
+        )
+        val sc = AbrpRouteEngine.parseOsmChargerCandidate(37.0, -122.0, superchargerTags)
+        assertNotNull(sc)
+        assertTrue(sc!!.isTesla400v)
+        assertEquals(97, sc.powerKw)
+    }
+
+    @Test
+    fun ranks800vChargersHigherForIoniq5AndHonorsExactNetworkFilter() {
         val ea = ChargerCandidate(
             name = "Electrify America - Kettleman City",
             network = "Electrify America",
@@ -66,17 +107,18 @@ class AbrpRouteEngineTest {
             networkFilter = ChargerNetworkFilter.ANY_FAST,
             preferredTier = ChargerSpeedTier.FAST_800V,
         )
-        assertNotNull(anyBest)
         assertEquals("Electrify America", anyBest?.network)
 
-        val teslaBest = AbrpRouteEngine.rankChargerCandidates(
+        // With requireExactNetwork = true, EVgo absent must return null so caller expands radius
+        val evgoMissing = AbrpRouteEngine.rankChargerCandidates(
             candidates = listOf(tesla, ea),
             targetLat = 36.004,
             targetLon = -119.960,
-            networkFilter = ChargerNetworkFilter.TESLA,
-            preferredTier = ChargerSpeedTier.TESLA_400V,
+            networkFilter = ChargerNetworkFilter.EVGO,
+            preferredTier = ChargerSpeedTier.FAST_800V,
+            requireExactNetwork = true,
         )
-        assertEquals("Tesla Supercharger", teslaBest?.network)
+        assertNull(evgoMissing)
     }
 
     @Test
@@ -123,5 +165,56 @@ class AbrpRouteEngineTest {
         assertEquals("Electrify America Plaza", plan.stops.first().stationName)
         assertTrue(plan.googleMapsMultiStopUrl.startsWith("https://www.google.com/maps/dir/?api=1"))
         assertTrue(plan.googleMapsMultiStopUrl.contains("waypoints="))
+    }
+
+    @Test
+    fun handlesUltraLongRouteOverMaxStopsWithWarningAndHonestArrivalSoc() = runBlocking {
+        val ny = PlaceSuggestion("New York", "NY", 40.7128, -74.0060)
+        val la = PlaceSuggestion("Los Angeles", "CA", 34.0522, -118.2437)
+        val pts = listOf(
+            RouteGeoPoint(40.7128, -74.0060, 0.0),
+            RouteGeoPoint(34.0522, -118.2437, 2800.0),
+        )
+        val plan = AbrpRouteEngine.simulateRouteWithChargers(
+            origin = ny,
+            destination = la,
+            roadRoute = RoadRouteResult(distanceMiles = 2800.0, durationMinutes = 2400, points = pts),
+            startSocPercent = 80.0,
+            arrivalBufferPercent = 15,
+            chargeToPercent = 80,
+            batteryCapacityKwh = 77.4,
+            speed = CruisingSpeed.HIGHWAY_75,
+            weather = WeatherCondition.COLD,
+            preferredChargerTier = ChargerSpeedTier.FAST_800V,
+            networkFilter = ChargerNetworkFilter.ANY_FAST,
+            chargerResolver = { _, _, _, _ -> null },
+        )
+        assertEquals(10, plan.stops.size)
+        assertNotNull("Exceeding max stops must warn user", plan.warningMessage)
+        assertEquals("Uncovered miles must not falsely report 80% arrival", 0, plan.arrivalSocPercent)
+    }
+
+    @Test
+    fun handlesShortTripBelowBufferGracefullyWithoutNegativeStopMile() = runBlocking {
+        val a = PlaceSuggestion("Start", "", 37.77, -122.41)
+        val b = PlaceSuggestion("End", "", 37.80, -122.41)
+        val pts = listOf(RouteGeoPoint(37.77, -122.41, 0.0), RouteGeoPoint(37.80, -122.41, 4.0))
+        val plan = AbrpRouteEngine.simulateRouteWithChargers(
+            origin = a,
+            destination = b,
+            roadRoute = RoadRouteResult(distanceMiles = 4.0, durationMinutes = 8, points = pts),
+            startSocPercent = 16.0,
+            arrivalBufferPercent = 15,
+            chargeToPercent = 80,
+            batteryCapacityKwh = 77.4,
+            speed = CruisingSpeed.HIGHWAY_70,
+            weather = WeatherCondition.MILD,
+            preferredChargerTier = ChargerSpeedTier.FAST_800V,
+            networkFilter = ChargerNetworkFilter.ANY_FAST,
+            chargerResolver = { _, _, _, _ -> null },
+        )
+        assertTrue(plan.stops.isEmpty())
+        assertTrue(plan.arrivalSocPercent in 10..15)
+        assertNotNull(plan.warningMessage)
     }
 }

@@ -77,7 +77,27 @@ class BluelinkUsaClient(
         session?.let { VehicleSnapshot(it.car, it.status) }
 
     override fun updateConfig(newConfig: AppConfig) {
+        val prevUnit = config.distanceUnit
         config = newConfig
+        if (prevUnit != newConfig.distanceUnit) {
+            session?.let { current ->
+                val convertedStatus = current.status.copy(
+                    range = if (current.status.range > 0) {
+                        ApiUtils.convertDistanceRounded(current.status.range.toDouble(), prevUnit, newConfig.distanceUnit)
+                    } else {
+                        0
+                    },
+                    odometer = if (current.status.odometer > 0) {
+                        ApiUtils.convertDistanceRounded(current.status.odometer.toDouble(), prevUnit, newConfig.distanceUnit)
+                    } else {
+                        0
+                    },
+                )
+                val updated = current.copy(status = convertedStatus)
+                session = updated
+                storage.saveSession(updated)
+            }
+        }
     }
 
     override suspend fun init(refreshAuth: Boolean) {
@@ -136,22 +156,35 @@ class BluelinkUsaClient(
         }
         if (noCache || current.status.lastStatusCheckMs + statusCheckIntervalMs < now) {
             val updatedStatus = fetchCarStatus(current.car.id, forceUpdate = false, includeLocation = includeLocation)
-            // Guard against Hyundai's cached endpoint returning an older stale snapshot
-            // that would overwrite a fresher live wake snapshot we already hold.
-            if (updatedStatus.lastRemoteStatusCheckMs > 0L &&
-                current.status.lastRemoteStatusCheckMs > updatedStatus.lastRemoteStatusCheckMs
-            ) {
-                return VehicleSnapshot(current.car, current.status)
-            }
-            val updated = current.copy(
-                tokens = tokens ?: current.tokens,
-                status = updatedStatus,
-            )
+            val updated = mergeStatusSafely(current, updatedStatus, forceUpdate = false, now = now)
             session = updated
             storage.saveSession(updated)
             return VehicleSnapshot(updated.car, updated.status)
         }
         return VehicleSnapshot(current.car, current.status)
+    }
+
+    private fun mergeStatusSafely(
+        current: CachedSession,
+        incoming: BluelinkStatus,
+        forceUpdate: Boolean,
+        now: Long,
+    ): CachedSession {
+        val currentRemote = current.status.lastRemoteStatusCheckMs
+        val incomingRemote = incoming.lastRemoteStatusCheckMs
+        val isStale = !forceUpdate && currentRemote > 0L && (
+            incomingRemote <= 0L || currentRemote > incomingRemote + CLOCK_SKEW_TOLERANCE_MS
+            )
+        val resolvedStatus = if (isStale) {
+            // Keep fresher live wake snapshot, but update lastStatusCheckMs so polling cooldown works
+            current.status.copy(lastStatusCheckMs = now)
+        } else {
+            incoming
+        }
+        return current.copy(
+            tokens = tokens ?: current.tokens,
+            status = resolvedStatus,
+        )
     }
 
     override suspend fun sendLock(): CommandResult = lockUnlock(shouldLock = true)
@@ -372,11 +405,13 @@ class BluelinkUsaClient(
         location: VehicleLocation?,
     ): BluelinkStatus {
         val now = System.currentTimeMillis()
-        val lastRemoteMs = parseHyundaiDateTimeMs(status["dateTime"])
+        val parsedRemoteMs = parseHyundaiDateTimeMsOrNull(status["dateTime"])
+        val effectiveRemoteMs = parsedRemoteMs ?: if (forceUpdate) now else 0L
         val cachedStatus = session?.status
         val statusOdo = status.doubleOrNull("odometer")?.takeIf { it > 0.0 } ?: 0.0
-        val carOdo = (session?.car?.odometer ?: carOdometer).toDouble().coerceAtLeast(0.0)
-        val rawOdometer = maxOf(statusOdo, carOdo)
+        val freshCarOdo = carOdometer.toDouble().coerceAtLeast(0.0)
+        val cachedCarOdo = (session?.car?.odometer ?: 0).toDouble().coerceAtLeast(0.0)
+        val rawOdometer = maxOf(statusOdo, freshCarOdo, cachedCarOdo)
         val convertedOdometer = ApiUtils.convertDistance(rawOdometer, apiDistanceUnit, config.distanceUnit)
 
         val doorOpenObj = status["doorOpen"]?.asObj()
@@ -403,7 +438,7 @@ class BluelinkUsaClient(
         if (evStatus == null) {
             return BluelinkStatus(
                 lastStatusCheckMs = now,
-                lastRemoteStatusCheckMs = if (forceUpdate) now else lastRemoteMs,
+                lastRemoteStatusCheckMs = effectiveRemoteMs,
                 isCharging = cachedStatus?.isCharging ?: false,
                 isPluggedIn = cachedStatus?.isPluggedIn ?: false,
                 chargingPowerKw = cachedStatus?.chargingPowerKw ?: 0.0,
@@ -474,7 +509,7 @@ class BluelinkUsaClient(
 
         return BluelinkStatus(
             lastStatusCheckMs = now,
-            lastRemoteStatusCheckMs = if (forceUpdate) now else lastRemoteMs,
+            lastRemoteStatusCheckMs = effectiveRemoteMs,
             isCharging = isCharging,
             isPluggedIn = (evStatus.intOrNull("batteryPlugin") ?: 0) > 0,
             chargingPowerKw = chargingPower,
@@ -518,10 +553,10 @@ class BluelinkUsaClient(
             }
             if (statusStr == "SUCCESS") {
                 val updatedStatus = fetchCarStatus(current.car.id, forceUpdate = false, includeLocation = false)
-                val updated = current.copy(tokens = tokens ?: current.tokens, status = updatedStatus)
+                val updated = mergeStatusSafely(current, updatedStatus, forceUpdate = false, now = System.currentTimeMillis())
                 session = updated
                 storage.saveSession(updated)
-                return CommandResult(isSuccess = true, status = updatedStatus)
+                return CommandResult(isSuccess = true, status = updated.status)
             }
             delay(pollDelayMs)
         }
@@ -843,7 +878,9 @@ class BluelinkUsaClient(
                 .replace("%2D", "-")
                 .replace("%5F", "_")
 
-        fun parseHyundaiDateTimeMs(raw: JsonElement?): Long {
+        private const val CLOCK_SKEW_TOLERANCE_MS = 2 * 60_000L
+
+        fun parseHyundaiDateTimeMsOrNull(raw: JsonElement?): Long? {
             val str = (raw as? JsonPrimitive)?.contentOrNull?.trim()
             if (!str.isNullOrEmpty()) {
                 if (Regex("^\\d{14}$").matches(str)) {
@@ -860,8 +897,11 @@ class BluelinkUsaClient(
                 }
                 str.toLongOrNull()?.let { return it }
             }
-            return System.currentTimeMillis()
+            return null
         }
+
+        fun parseHyundaiDateTimeMs(raw: JsonElement?): Long =
+            parseHyundaiDateTimeMsOrNull(raw) ?: 0L
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)

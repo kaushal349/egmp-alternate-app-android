@@ -149,24 +149,25 @@ fun DriveScreen(
     onMarkMaintenanceDone: (String, Int) -> Unit,
     onAddManualTrip: (Double, Double?, Double?) -> Unit,
     onClearTrips: () -> Unit,
-    onSearchOrigin: (String) -> Unit = {},
-    onSearchDestination: (String) -> Unit = {},
+    onUpdateOriginQuery: (String) -> Unit = {},
+    onSelectOrigin: (PlaceSuggestion) -> Unit = {},
+    onUpdateDestinationQuery: (String) -> Unit = {},
+    onSelectDestination: (PlaceSuggestion) -> Unit = {},
+    onSwapEndpoints: () -> Unit = {},
     onClearOriginSuggestions: () -> Unit = {},
     onClearDestinationSuggestions: () -> Unit = {},
     onUseCurrentLocationOrigin: () -> Unit = {},
-    onPlanAbrpRoute: (
-        selectedOrigin: PlaceSuggestion?,
-        originQuery: String,
-        selectedDestination: PlaceSuggestion?,
-        destinationQuery: String,
-        startSocPercent: Double,
-        arrivalBufferPercent: Int,
-        chargeToPercent: Int,
+    onUpdatePlannerParams: (
+        startSocOverride: Float?,
         speed: CruisingSpeed,
         weather: WeatherCondition,
         chargerTier: ChargerSpeedTier,
         networkFilter: ChargerNetworkFilter,
-    ) -> Unit = { _, _, _, _, _, _, _, _, _, _, _ -> },
+        arrivalBuffer: Int,
+        chargeToPercent: Int,
+        offlineTripMiles: Double,
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onPlanAbrpRoute: () -> Unit = {},
     onClearRoutePlan: () -> Unit = {},
 ) {
     var selectedSectionIndex by rememberSaveable { mutableIntStateOf(0) }
@@ -240,11 +241,15 @@ fun DriveScreen(
         when (selectedSection) {
             DriveSection.PLANNER -> JourneyPlannerSection(
                 state = state,
-                onSearchOrigin = onSearchOrigin,
-                onSearchDestination = onSearchDestination,
+                onUpdateOriginQuery = onUpdateOriginQuery,
+                onSelectOrigin = onSelectOrigin,
+                onUpdateDestinationQuery = onUpdateDestinationQuery,
+                onSelectDestination = onSelectDestination,
+                onSwapEndpoints = onSwapEndpoints,
                 onClearOriginSuggestions = onClearOriginSuggestions,
                 onClearDestinationSuggestions = onClearDestinationSuggestions,
                 onUseCurrentLocationOrigin = onUseCurrentLocationOrigin,
+                onUpdatePlannerParams = onUpdatePlannerParams,
                 onPlanAbrpRoute = onPlanAbrpRoute,
                 onClearRoutePlan = onClearRoutePlan,
             )
@@ -273,61 +278,66 @@ fun DriveScreen(
 @Composable
 private fun JourneyPlannerSection(
     state: CarUiState,
-    onSearchOrigin: (String) -> Unit,
-    onSearchDestination: (String) -> Unit,
+    onUpdateOriginQuery: (String) -> Unit,
+    onSelectOrigin: (PlaceSuggestion) -> Unit,
+    onUpdateDestinationQuery: (String) -> Unit,
+    onSelectDestination: (PlaceSuggestion) -> Unit,
+    onSwapEndpoints: () -> Unit,
     onClearOriginSuggestions: () -> Unit,
     onClearDestinationSuggestions: () -> Unit,
     onUseCurrentLocationOrigin: () -> Unit,
-    onPlanAbrpRoute: (
-        selectedOrigin: PlaceSuggestion?,
-        originQuery: String,
-        selectedDestination: PlaceSuggestion?,
-        destinationQuery: String,
-        startSocPercent: Double,
-        arrivalBufferPercent: Int,
-        chargeToPercent: Int,
+    onUpdatePlannerParams: (
+        startSocOverride: Float?,
         speed: CruisingSpeed,
         weather: WeatherCondition,
         chargerTier: ChargerSpeedTier,
         networkFilter: ChargerNetworkFilter,
+        arrivalBuffer: Int,
+        chargeToPercent: Int,
+        offlineTripMiles: Double,
     ) -> Unit,
+    onPlanAbrpRoute: () -> Unit,
     onClearRoutePlan: () -> Unit,
 ) {
     val context = LocalContext.current
-    val liveSoc = state.status?.soc?.roundToInt()?.coerceIn(5, 100)
+    val p = state.planner
+    val liveSoc = state.status?.soc?.takeIf { it > 0.0 }?.roundToInt()?.coerceIn(5, 100)
     val distanceUnit = state.config.distanceUnit
     val tempUnit = state.config.tempUnit
     val batteryKwh = state.watchdogSettings.batteryCapacityKwh
 
-    var startSoc by remember { mutableFloatStateOf((liveSoc ?: 80).toFloat()) }
-    var hasEditedSoc by remember { mutableStateOf(false) }
-    LaunchedEffect(liveSoc) {
-        if (liveSoc != null && !hasEditedSoc) {
-            startSoc = liveSoc.toFloat()
+    val startSoc = p.startSocOverride ?: (liveSoc ?: 80).toFloat()
+    val hasEditedSoc = p.startSocOverride != null
+    val speed = p.speed
+    val weather = p.weather
+    val chargerTier = p.chargerTier
+    val networkFilter = p.networkFilter
+    val arrivalBuffer = p.arrivalBuffer
+    val chargeToPercent = p.chargeToPercent
+    val originQuery = p.originQuery
+    val destinationQuery = p.destinationQuery
+
+    var showOfflineDistanceMode by rememberSaveable { mutableStateOf(false) }
+    var tripDistanceInput by remember(distanceUnit) {
+        val displayVal = if (distanceUnit == DistanceUnit.KM) {
+            (p.offlineTripMiles * 1.60934).roundToInt()
+        } else {
+            p.offlineTripMiles.roundToInt()
         }
+        mutableStateOf(displayVal.toString())
     }
 
-    var speed by remember { mutableStateOf(CruisingSpeed.HIGHWAY_70) }
-    var weather by remember { mutableStateOf(WeatherCondition.MILD) }
-    var chargerTier by remember { mutableStateOf(ChargerSpeedTier.FAST_800V) }
-    var networkFilter by remember { mutableStateOf(ChargerNetworkFilter.ANY_FAST) }
-    var arrivalBuffer by remember { mutableIntStateOf(15) }
-    var chargeToPercent by remember { mutableIntStateOf(80) }
-
-    // ABRP From / To state
-    var originQuery by rememberSaveable { mutableStateOf("Current GPS Location") }
-    var selectedOrigin by remember { mutableStateOf<PlaceSuggestion?>(null) }
-    var destinationQuery by rememberSaveable { mutableStateOf("") }
-    var selectedDestination by remember { mutableStateOf<PlaceSuggestion?>(null) }
-    var showOfflineDistanceMode by rememberSaveable { mutableStateOf(false) }
-    var tripDistanceInput by rememberSaveable { mutableStateOf("280") }
-
-    // Sync resolved GPS origin when user taps "Current GPS"
-    LaunchedEffect(state.resolvedCurrentOrigin) {
-        state.resolvedCurrentOrigin?.let { loc ->
-            selectedOrigin = loc
-            originQuery = loc.displayName
-        }
+    fun emitParams(
+        newSoc: Float? = p.startSocOverride,
+        newSpeed: CruisingSpeed = p.speed,
+        newWeather: WeatherCondition = p.weather,
+        newTier: ChargerSpeedTier = p.chargerTier,
+        newNetwork: ChargerNetworkFilter = p.networkFilter,
+        newBuffer: Int = p.arrivalBuffer,
+        newChargeTo: Int = p.chargeToPercent,
+        newOfflineMiles: Double = p.offlineTripMiles,
+    ) {
+        onUpdatePlannerParams(newSoc, newSpeed, newWeather, newTier, newNetwork, newBuffer, newChargeTo, newOfflineMiles)
     }
 
     val rangeEstimate = remember(startSoc, batteryKwh, speed, weather, arrivalBuffer) {
@@ -391,14 +401,10 @@ private fun JourneyPlannerSection(
                 }
             }
 
-            // Origin Field + 1-Tap GPS + Swap
+            // Origin Field + 1-Tap GPS
             OutlinedTextField(
                 value = originQuery,
-                onValueChange = { text ->
-                    originQuery = text
-                    selectedOrigin = null
-                    onSearchOrigin(text)
-                },
+                onValueChange = { text -> onUpdateOriginQuery(text) },
                 label = { Text("From (Start)") },
                 placeholder = { Text("Current GPS Location or city") },
                 singleLine = true,
@@ -431,8 +437,7 @@ private fun JourneyPlannerSection(
                         }
                         if (originQuery.isNotBlank()) {
                             IconButton(onClick = {
-                                originQuery = ""
-                                selectedOrigin = null
+                                onUpdateOriginQuery("")
                                 onClearOriginSuggestions()
                             }) {
                                 Icon(Icons.Rounded.Close, contentDescription = "Clear origin", modifier = Modifier.size(16.dp))
@@ -447,22 +452,14 @@ private fun JourneyPlannerSection(
             if (state.originSuggestions.isNotEmpty()) {
                 PlaceSuggestionsCard(
                     suggestions = state.originSuggestions,
-                    onSelect = { place ->
-                        selectedOrigin = place
-                        originQuery = if (place.subtitle.isNotBlank()) "${place.displayName}, ${place.subtitle}" else place.displayName
-                        onClearOriginSuggestions()
-                    },
+                    onSelect = { place -> onSelectOrigin(place) },
                 )
             }
 
             // Destination Field + Swap button
             OutlinedTextField(
                 value = destinationQuery,
-                onValueChange = { text ->
-                    destinationQuery = text
-                    selectedDestination = null
-                    onSearchDestination(text)
-                },
+                onValueChange = { text -> onUpdateDestinationQuery(text) },
                 label = { Text("To (Destination)") },
                 placeholder = { Text("Search city, national park, or address…") },
                 singleLine = true,
@@ -476,22 +473,12 @@ private fun JourneyPlannerSection(
                 },
                 trailingIcon = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = {
-                            val tmpQ = originQuery
-                            val tmpP = selectedOrigin
-                            originQuery = destinationQuery
-                            selectedOrigin = selectedDestination
-                            destinationQuery = tmpQ
-                            selectedDestination = tmpP
-                            onClearOriginSuggestions()
-                            onClearDestinationSuggestions()
-                        }) {
+                        IconButton(onClick = onSwapEndpoints) {
                             Icon(Icons.Rounded.SwapVert, contentDescription = "Swap start & destination", modifier = Modifier.size(18.dp))
                         }
                         if (destinationQuery.isNotBlank()) {
                             IconButton(onClick = {
-                                destinationQuery = ""
-                                selectedDestination = null
+                                onUpdateDestinationQuery("")
                                 onClearDestinationSuggestions()
                             }) {
                                 Icon(Icons.Rounded.Close, contentDescription = "Clear destination", modifier = Modifier.size(16.dp))
@@ -506,11 +493,7 @@ private fun JourneyPlannerSection(
             if (state.destinationSuggestions.isNotEmpty()) {
                 PlaceSuggestionsCard(
                     suggestions = state.destinationSuggestions,
-                    onSelect = { place ->
-                        selectedDestination = place
-                        destinationQuery = if (place.subtitle.isNotBlank()) "${place.displayName}, ${place.subtitle}" else place.displayName
-                        onClearDestinationSuggestions()
-                    },
+                    onSelect = { place -> onSelectDestination(place) },
                 )
             }
 
@@ -535,10 +518,7 @@ private fun JourneyPlannerSection(
                 }
                 Slider(
                     value = startSoc,
-                    onValueChange = {
-                        hasEditedSoc = true
-                        startSoc = it
-                    },
+                    onValueChange = { emitParams(newSoc = it) },
                     valueRange = 5f..100f,
                 )
             }
@@ -549,12 +529,12 @@ private fun JourneyPlannerSection(
                     FilterChip(
                         selected = networkFilter == net,
                         onClick = {
-                            networkFilter = net
-                            if (net == ChargerNetworkFilter.TESLA) {
-                                chargerTier = ChargerSpeedTier.TESLA_400V
-                            } else if (net == ChargerNetworkFilter.ELECTRIFY_AMERICA) {
-                                chargerTier = ChargerSpeedTier.FAST_800V
+                            val syncedTier = if (net == ChargerNetworkFilter.TESLA) {
+                                ChargerSpeedTier.TESLA_400V
+                            } else {
+                                ChargerSpeedTier.FAST_800V
                             }
+                            emitParams(newNetwork = net, newTier = syncedTier)
                         },
                         label = { Text(net.label) },
                     )
@@ -577,21 +557,7 @@ private fun JourneyPlannerSection(
             }
 
             Button(
-                onClick = {
-                    onPlanAbrpRoute(
-                        selectedOrigin,
-                        originQuery,
-                        selectedDestination,
-                        destinationQuery,
-                        startSoc.toDouble(),
-                        arrivalBuffer,
-                        chargeToPercent,
-                        speed,
-                        weather,
-                        chargerTier,
-                        networkFilter,
-                    )
-                },
+                onClick = onPlanAbrpRoute,
                 enabled = !state.isPlanningRoute && destinationQuery.trim().length >= 2,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -682,7 +648,7 @@ private fun JourneyPlannerSection(
                     }
                     FilterChip(
                         selected = speed == option,
-                        onClick = { speed = option },
+                        onClick = { emitParams(newSpeed = option) },
                         label = { Text(speedText) },
                     )
                 }
@@ -697,7 +663,7 @@ private fun JourneyPlannerSection(
                 WeatherCondition.entries.forEach { option ->
                     FilterChip(
                         selected = weather == option,
-                        onClick = { weather = option },
+                        onClick = { emitParams(newWeather = option) },
                         label = { Text("${option.label} (${option.detailFor(tempUnit)})") },
                     )
                 }
@@ -713,7 +679,7 @@ private fun JourneyPlannerSection(
                         listOf(10, 15, 20).forEach { buf ->
                             FilterChip(
                                 selected = arrivalBuffer == buf,
-                                onClick = { arrivalBuffer = buf },
+                                onClick = { emitParams(newBuffer = buf) },
                                 label = { Text("≥$buf%") },
                             )
                         }
@@ -725,7 +691,7 @@ private fun JourneyPlannerSection(
                         listOf(80, 90).forEach { target ->
                             FilterChip(
                                 selected = chargeToPercent == target,
-                                onClick = { chargeToPercent = target },
+                                onClick = { emitParams(newChargeTo = target) },
                                 label = { Text("$target%") },
                             )
                         }
@@ -810,7 +776,14 @@ private fun JourneyPlannerSection(
                 )
                 OutlinedTextField(
                     value = tripDistanceInput,
-                    onValueChange = { input -> tripDistanceInput = sanitizeDecimalInput(input) },
+                    onValueChange = { input ->
+                        val cleaned = sanitizeDecimalInput(input)
+                        tripDistanceInput = cleaned
+                        cleaned.toDoubleOrNull()?.takeIf { it > 0.0 }?.let { entered ->
+                            val mi = if (distanceUnit == DistanceUnit.KM) entered * 0.621371 else entered
+                            emitParams(newOfflineMiles = mi)
+                        }
+                    },
                     label = { Text("Trip distance (${distanceUnit.label})") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -821,7 +794,10 @@ private fun JourneyPlannerSection(
                         val displayVal = if (distanceUnit == DistanceUnit.KM) (mi * 1.60934).roundToInt() else mi
                         FilterChip(
                             selected = tripDistanceInput == displayVal.toString(),
-                            onClick = { tripDistanceInput = displayVal.toString() },
+                            onClick = {
+                                tripDistanceInput = displayVal.toString()
+                                emitParams(newOfflineMiles = mi.toDouble())
+                            },
                             label = { Text("$displayVal ${distanceUnit.label}") },
                         )
                     }
@@ -830,7 +806,7 @@ private fun JourneyPlannerSection(
                     ChargerSpeedTier.entries.forEach { tier ->
                         FilterChip(
                             selected = chargerTier == tier,
-                            onClick = { chargerTier = tier },
+                            onClick = { emitParams(newTier = tier) },
                             label = { Text(tier.shortLabel) },
                         )
                     }
@@ -1036,8 +1012,13 @@ private fun AbrpRouteResultSection(
                                     }
                                 }
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    val stopTitle = if (stop.isEstimatedZone && stop.atRouteMile > 0) {
+                                        "${stop.stationName} (${formatDist(stop.atRouteMile)})"
+                                    } else {
+                                        stop.stationName
+                                    }
                                     Text(
-                                        text = stop.stationName,
+                                        text = stopTitle,
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = 2,

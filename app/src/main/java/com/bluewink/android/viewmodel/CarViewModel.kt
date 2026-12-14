@@ -46,6 +46,7 @@ import com.bluewink.android.storage.BluewinkStorage
 import com.bluewink.android.utils.ErrorMessages
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,6 +54,25 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+
+data class RoutePlannerUiState(
+    val originQuery: String = CURRENT_GPS_LABEL,
+    val selectedOrigin: PlaceSuggestion? = null,
+    val destinationQuery: String = "",
+    val selectedDestination: PlaceSuggestion? = null,
+    val startSocOverride: Float? = null,
+    val speed: CruisingSpeed = CruisingSpeed.HIGHWAY_70,
+    val weather: WeatherCondition = WeatherCondition.MILD,
+    val chargerTier: ChargerSpeedTier = ChargerSpeedTier.FAST_800V,
+    val networkFilter: ChargerNetworkFilter = ChargerNetworkFilter.ANY_FAST,
+    val arrivalBuffer: Int = 15,
+    val chargeToPercent: Int = 80,
+    val offlineTripMiles: Double = 280.0,
+) {
+    companion object {
+        const val CURRENT_GPS_LABEL = "Current GPS Location"
+    }
+}
 
 data class CarUiState(
     val config: AppConfig = AppConfig(),
@@ -77,12 +97,12 @@ data class CarUiState(
     val twelveVoltHistory: List<TwelveVoltSample> = emptyList(),
     val tripHistory: List<TripRecord> = emptyList(),
     val maintenanceItems: List<MaintenanceItem> = emptyList(),
+    val planner: RoutePlannerUiState = RoutePlannerUiState(),
     val routePlan: AbrpRoutePlan? = null,
     val isPlanningRoute: Boolean = false,
     val routePlanError: String? = null,
     val originSuggestions: List<PlaceSuggestion> = emptyList(),
     val destinationSuggestions: List<PlaceSuggestion> = emptyList(),
-    val resolvedCurrentOrigin: PlaceSuggestion? = null,
     val isLocatingOrigin: Boolean = false,
 )
 
@@ -98,6 +118,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     private var refreshJob: Job? = null
     private var originSearchJob: Job? = null
     private var destSearchJob: Job? = null
+    private var locateOriginJob: Job? = null
     private var routePlanJob: Job? = null
 
     private val _uiState = MutableStateFlow(CarUiState())
@@ -213,6 +234,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                 if (!forceFreshLogin && !newClient.isDemo) {
                     refreshStatus(forceWake = false, includeLocation = false)
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 client = null
                 _uiState.update {
@@ -247,6 +270,11 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         fromPullToRefresh: Boolean = false,
     ) {
         val activeClient = client ?: return
+        val currentState = _uiState.value
+        // Prevent overlapping cellular wakes (e.g. pulling down while Wake Vehicle is already in flight)
+        if (forceWake && (currentState.isLoading || currentState.isRefreshing)) {
+            return
+        }
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             _uiState.update {
@@ -271,6 +299,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 recordStatusTelemetry(snapshot.status, isDemo = activeClient.isDemo)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -295,12 +325,12 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
             val convertedStatus = if (previousDistanceUnit != distanceUnit && state.status != null) {
                 state.status.copy(
                     range = if (state.status.range > 0) {
-                        ApiUtils.convertDistance(state.status.range.toDouble(), previousDistanceUnit, distanceUnit)
+                        ApiUtils.convertDistanceRounded(state.status.range.toDouble(), previousDistanceUnit, distanceUnit)
                     } else {
                         0
                     },
                     odometer = if (state.status.odometer > 0) {
-                        ApiUtils.convertDistance(state.status.odometer.toDouble(), previousDistanceUnit, distanceUnit)
+                        ApiUtils.convertDistanceRounded(state.status.odometer.toDouble(), previousDistanceUnit, distanceUnit)
                     } else {
                         0
                     },
@@ -401,6 +431,10 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectAndReset() {
         connectJob?.cancel()
         refreshJob?.cancel()
+        originSearchJob?.cancel()
+        destSearchJob?.cancel()
+        locateOriginJob?.cancel()
+        routePlanJob?.cancel()
         val app = getApplication<Application>()
         ParkingTimerScheduler.cancel(app)
         ParkingNotificationHelper.cancelParkedNotification(app)
@@ -720,12 +754,100 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ------------------------------------------------------------------------
-    // ABRP-Style Free EV Route Planner
+    // ABRP-Style Free EV Route Planner (Hoisted State — Survives Tab Switches)
     // ------------------------------------------------------------------------
 
-    fun searchOriginPlaces(query: String) {
+    fun updatePlannerOriginQuery(query: String) {
+        locateOriginJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isLocatingOrigin = false,
+                planner = it.planner.copy(originQuery = query, selectedOrigin = null),
+            )
+        }
+        searchOriginPlaces(query)
+    }
+
+    fun selectPlannerOrigin(place: PlaceSuggestion) {
+        locateOriginJob?.cancel()
         originSearchJob?.cancel()
-        if (query.trim().length < 2) {
+        val label = if (place.subtitle.isNotBlank()) "${place.displayName}, ${place.subtitle}" else place.displayName
+        _uiState.update {
+            it.copy(
+                isLocatingOrigin = false,
+                originSuggestions = emptyList(),
+                planner = it.planner.copy(originQuery = label, selectedOrigin = place),
+            )
+        }
+    }
+
+    fun updatePlannerDestinationQuery(query: String) {
+        _uiState.update {
+            it.copy(planner = it.planner.copy(destinationQuery = query, selectedDestination = null))
+        }
+        searchDestinationPlaces(query)
+    }
+
+    fun selectPlannerDestination(place: PlaceSuggestion) {
+        destSearchJob?.cancel()
+        val label = if (place.subtitle.isNotBlank()) "${place.displayName}, ${place.subtitle}" else place.displayName
+        _uiState.update {
+            it.copy(
+                destinationSuggestions = emptyList(),
+                planner = it.planner.copy(destinationQuery = label, selectedDestination = place),
+            )
+        }
+    }
+
+    fun swapPlannerEndpoints() {
+        locateOriginJob?.cancel()
+        originSearchJob?.cancel()
+        destSearchJob?.cancel()
+        _uiState.update { state ->
+            val p = state.planner
+            state.copy(
+                isLocatingOrigin = false,
+                originSuggestions = emptyList(),
+                destinationSuggestions = emptyList(),
+                planner = p.copy(
+                    originQuery = p.destinationQuery,
+                    selectedOrigin = p.selectedDestination,
+                    destinationQuery = p.originQuery,
+                    selectedDestination = p.selectedOrigin,
+                ),
+            )
+        }
+    }
+
+    fun updatePlannerParams(
+        startSocOverride: Float? = _uiState.value.planner.startSocOverride,
+        speed: CruisingSpeed = _uiState.value.planner.speed,
+        weather: WeatherCondition = _uiState.value.planner.weather,
+        chargerTier: ChargerSpeedTier = _uiState.value.planner.chargerTier,
+        networkFilter: ChargerNetworkFilter = _uiState.value.planner.networkFilter,
+        arrivalBuffer: Int = _uiState.value.planner.arrivalBuffer,
+        chargeToPercent: Int = _uiState.value.planner.chargeToPercent,
+        offlineTripMiles: Double = _uiState.value.planner.offlineTripMiles,
+    ) {
+        _uiState.update { state ->
+            state.copy(
+                planner = state.planner.copy(
+                    startSocOverride = startSocOverride,
+                    speed = speed,
+                    weather = weather,
+                    chargerTier = chargerTier,
+                    networkFilter = networkFilter,
+                    arrivalBuffer = arrivalBuffer,
+                    chargeToPercent = chargeToPercent,
+                    offlineTripMiles = offlineTripMiles,
+                ),
+            )
+        }
+    }
+
+    private fun searchOriginPlaces(query: String) {
+        originSearchJob?.cancel()
+        if (query.trim().length < 2 || query.equals(RoutePlannerUiState.CURRENT_GPS_LABEL, ignoreCase = true)) {
             _uiState.update { it.copy(originSuggestions = emptyList()) }
             return
         }
@@ -737,15 +859,15 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun searchDestinationPlaces(query: String) {
+    private fun searchDestinationPlaces(query: String) {
         destSearchJob?.cancel()
-        if (query.trim().length < 2) {
+        if (query.trim().length < 2 || query.equals(RoutePlannerUiState.CURRENT_GPS_LABEL, ignoreCase = true)) {
             _uiState.update { it.copy(destinationSuggestions = emptyList()) }
             return
         }
         destSearchJob = viewModelScope.launch {
             delay(280L)
-            val bias = _uiState.value.resolvedCurrentOrigin?.let { it.latitude to it.longitude }
+            val bias = _uiState.value.planner.selectedOrigin?.let { it.latitude to it.longitude }
                 ?: _uiState.value.status?.location?.let { it.latitude to it.longitude }
             val results = AbrpRouteEngine.searchPlaces(query, bias?.first, bias?.second)
             _uiState.update { it.copy(destinationSuggestions = results) }
@@ -763,46 +885,22 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun useCurrentLocationAsOrigin() {
-        val app = getApplication<Application>()
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLocatingOrigin = true, routePlanError = null) }
-            val gps = if (BluetoothParkingHelper.hasAnyLocationPermission(app)) {
-                BluetoothParkingReceiver.captureBestOfflineLocation(app, timeoutMs = 5_000L)
-            } else {
-                null
-            }
-            val resolved = when {
-                gps != null -> PlaceSuggestion(
-                    displayName = "Current GPS Location",
-                    subtitle = String.format(java.util.Locale.US, "%.4f, %.4f", gps.latitude, gps.longitude),
-                    latitude = gps.latitude,
-                    longitude = gps.longitude,
-                )
-                _uiState.value.status?.location != null -> {
-                    val carLoc = _uiState.value.status!!.location!!
-                    PlaceSuggestion(
-                        displayName = "Car's Bluelink Location",
-                        subtitle = String.format(java.util.Locale.US, "%.4f, %.4f", carLoc.latitude, carLoc.longitude),
-                        latitude = carLoc.latitude,
-                        longitude = carLoc.longitude,
-                    )
-                }
-                _uiState.value.activeParkedSpot != null -> {
-                    val spot = _uiState.value.activeParkedSpot!!
-                    PlaceSuggestion(
-                        displayName = "Parked Car Location",
-                        subtitle = String.format(java.util.Locale.US, "%.4f, %.4f", spot.latitude, spot.longitude),
-                        latitude = spot.latitude,
-                        longitude = spot.longitude,
-                    )
-                }
-                else -> null
-            }
-            _uiState.update {
-                it.copy(
+        locateOriginJob?.cancel()
+        originSearchJob?.cancel()
+        locateOriginJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLocatingOrigin = true, routePlanError = null, originSuggestions = emptyList()) }
+            val resolved = resolveCurrentLocationPlace()
+            _uiState.update { state ->
+                state.copy(
                     isLocatingOrigin = false,
-                    resolvedCurrentOrigin = resolved,
-                    originSuggestions = emptyList(),
+                    planner = if (resolved != null) {
+                        state.planner.copy(
+                            originQuery = resolved.displayName,
+                            selectedOrigin = resolved,
+                        )
+                    } else {
+                        state.planner
+                    },
                     routePlanError = if (resolved == null) {
                         "Couldn't read GPS yet — type a starting city or grant Location permission."
                     } else {
@@ -813,22 +911,50 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun planAbrpRoute(
-        selectedOrigin: PlaceSuggestion?,
-        originQuery: String,
-        selectedDestination: PlaceSuggestion?,
-        destinationQuery: String,
-        startSocPercent: Double,
-        arrivalBufferPercent: Int,
-        chargeToPercent: Int,
-        speed: CruisingSpeed,
-        weather: WeatherCondition,
-        chargerTier: ChargerSpeedTier,
-        networkFilter: ChargerNetworkFilter,
-    ) {
+    private suspend fun resolveCurrentLocationPlace(): PlaceSuggestion? {
         val app = getApplication<Application>()
+        val gps = if (BluetoothParkingHelper.hasAnyLocationPermission(app)) {
+            BluetoothParkingReceiver.captureBestOfflineLocation(app, timeoutMs = 4_500L)
+        } else {
+            null
+        }
+        return when {
+            gps != null -> PlaceSuggestion(
+                displayName = RoutePlannerUiState.CURRENT_GPS_LABEL,
+                subtitle = String.format(java.util.Locale.US, "%.4f, %.4f", gps.latitude, gps.longitude),
+                latitude = gps.latitude,
+                longitude = gps.longitude,
+            )
+            _uiState.value.status?.location != null -> {
+                val carLoc = _uiState.value.status!!.location!!
+                PlaceSuggestion(
+                    displayName = "Car's Bluelink Location",
+                    subtitle = String.format(java.util.Locale.US, "%.4f, %.4f", carLoc.latitude, carLoc.longitude),
+                    latitude = carLoc.latitude,
+                    longitude = carLoc.longitude,
+                )
+            }
+            _uiState.value.activeParkedSpot != null -> {
+                val spot = _uiState.value.activeParkedSpot!!
+                PlaceSuggestion(
+                    displayName = "Parked Car Location",
+                    subtitle = String.format(java.util.Locale.US, "%.4f, %.4f", spot.latitude, spot.longitude),
+                    latitude = spot.latitude,
+                    longitude = spot.longitude,
+                )
+            }
+            else -> null
+        }
+    }
+
+    fun planAbrpRoute() {
         routePlanJob?.cancel()
         routePlanJob = viewModelScope.launch {
+            val stateSnapshot = _uiState.value
+            val p = stateSnapshot.planner
+            val liveSoc = stateSnapshot.status?.soc?.takeIf { it > 0.0 }?.toDouble()
+            val startSoc = p.startSocOverride?.toDouble() ?: liveSoc ?: 80.0
+
             _uiState.update {
                 it.copy(
                     isPlanningRoute = true,
@@ -838,45 +964,29 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             try {
-                // Resolve Origin (selected suggestion -> typed query -> live GPS -> Bluelink GPS)
+                // Resolve Origin (selected -> GPS placeholder/blank -> geocode query)
                 val origin = when {
-                    selectedOrigin != null -> selectedOrigin
-                    originQuery.trim().isNotEmpty() && !originQuery.equals("Current GPS Location", ignoreCase = true) -> {
-                        AbrpRouteEngine.searchPlaces(originQuery).firstOrNull()
-                            ?: throw IllegalStateException("Could not find starting place \"$originQuery\".")
+                    p.selectedOrigin != null -> p.selectedOrigin
+                    p.originQuery.isBlank() || p.originQuery.equals(RoutePlannerUiState.CURRENT_GPS_LABEL, ignoreCase = true) -> {
+                        resolveCurrentLocationPlace()
+                            ?: throw IllegalStateException("Enter a starting city or tap GPS to use your current location.")
                     }
                     else -> {
-                        val gps = if (BluetoothParkingHelper.hasAnyLocationPermission(app)) {
-                            BluetoothParkingReceiver.captureBestOfflineLocation(app, timeoutMs = 4_500L)
-                        } else {
-                            null
-                        }
-                        when {
-                            gps != null -> PlaceSuggestion(
-                                displayName = "Current GPS Location",
-                                subtitle = String.format(java.util.Locale.US, "%.4f, %.4f", gps.latitude, gps.longitude),
-                                latitude = gps.latitude,
-                                longitude = gps.longitude,
-                            )
-                            _uiState.value.status?.location != null -> {
-                                val carLoc = _uiState.value.status!!.location!!
-                                PlaceSuggestion("Car Location", "Bluelink GPS", carLoc.latitude, carLoc.longitude)
-                            }
-                            _uiState.value.activeParkedSpot != null -> {
-                                val spot = _uiState.value.activeParkedSpot!!
-                                PlaceSuggestion("Parked Car", "Saved spot", spot.latitude, spot.longitude)
-                            }
-                            else -> throw IllegalStateException("Enter a starting city or tap GPS to use your current location.")
-                        }
+                        AbrpRouteEngine.searchPlaces(p.originQuery).firstOrNull()
+                            ?: throw IllegalStateException("Could not find starting place \"${p.originQuery}\".")
                     }
                 }
 
-                // Resolve Destination
+                // Resolve Destination (selected -> GPS placeholder after swap -> geocode query)
                 val destination = when {
-                    selectedDestination != null -> selectedDestination
-                    destinationQuery.trim().isNotEmpty() -> {
-                        AbrpRouteEngine.searchPlaces(destinationQuery, origin.latitude, origin.longitude).firstOrNull()
-                            ?: throw IllegalStateException("Could not find destination \"$destinationQuery\".")
+                    p.selectedDestination != null -> p.selectedDestination
+                    p.destinationQuery.equals(RoutePlannerUiState.CURRENT_GPS_LABEL, ignoreCase = true) -> {
+                        resolveCurrentLocationPlace()
+                            ?: throw IllegalStateException("Couldn't read GPS for destination — type a destination city.")
+                    }
+                    p.destinationQuery.isNotBlank() -> {
+                        AbrpRouteEngine.searchPlaces(p.destinationQuery, origin.latitude, origin.longitude).firstOrNull()
+                            ?: throw IllegalStateException("Could not find destination \"${p.destinationQuery}\".")
                     }
                     else -> throw IllegalStateException("Enter a destination city or address.")
                 }
@@ -884,22 +994,28 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                 val plan = AbrpRouteEngine.planEvRoute(
                     origin = origin,
                     destination = destination,
-                    startSocPercent = startSocPercent,
-                    arrivalBufferPercent = arrivalBufferPercent,
-                    chargeToPercent = chargeToPercent,
-                    batteryCapacityKwh = _uiState.value.watchdogSettings.batteryCapacityKwh,
-                    speed = speed,
-                    weather = weather,
-                    preferredChargerTier = chargerTier,
-                    networkFilter = networkFilter,
+                    startSocPercent = startSoc,
+                    arrivalBufferPercent = p.arrivalBuffer,
+                    chargeToPercent = p.chargeToPercent,
+                    batteryCapacityKwh = stateSnapshot.watchdogSettings.batteryCapacityKwh,
+                    speed = p.speed,
+                    weather = p.weather,
+                    preferredChargerTier = p.chargerTier,
+                    networkFilter = p.networkFilter,
                 )
                 _uiState.update {
                     it.copy(
                         isPlanningRoute = false,
                         routePlan = plan,
                         routePlanError = null,
+                        planner = it.planner.copy(
+                            selectedOrigin = origin,
+                            selectedDestination = destination,
+                        ),
                     )
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -940,6 +1056,8 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 result.status?.let { recordStatusTelemetry(it, isDemo = activeClient.isDemo) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
