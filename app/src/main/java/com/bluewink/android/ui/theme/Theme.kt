@@ -7,6 +7,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import com.bluewink.android.model.AppTheme
 import com.bluewink.android.model.DarkModePreference
 
@@ -350,9 +351,9 @@ fun resolveColorScheme(theme: AppTheme, darkTheme: Boolean): ColorScheme {
         background = base.surface,
         onBackground = base.onSurface,
         surfaceContainerLowest = base.surface,
-        surfaceContainerLow = base.surfaceVariant.copy(alpha = 0.45f),
-        surfaceContainer = base.surfaceVariant.copy(alpha = 0.65f),
-        surfaceContainerHigh = base.surfaceVariant.copy(alpha = 0.85f),
+        surfaceContainerLow = lerp(base.surface, base.surfaceVariant, 0.28f),
+        surfaceContainer = lerp(base.surface, base.surfaceVariant, 0.48f),
+        surfaceContainerHigh = lerp(base.surface, base.surfaceVariant, 0.72f),
         surfaceContainerHighest = base.surfaceVariant,
     )
 }
