@@ -164,18 +164,12 @@ fun BluewinkApp(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_START -> viewModel.onAppForegroundChanged(true)
-                Lifecycle.Event.ON_RESUME -> viewModel.reloadParkingFromStorage()
-                Lifecycle.Event.ON_STOP -> viewModel.onAppForegroundChanged(false)
-                else -> Unit
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.reloadParkingFromStorage()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            viewModel.onAppForegroundChanged(false)
-        }
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val systemDark = isSystemInDarkTheme()

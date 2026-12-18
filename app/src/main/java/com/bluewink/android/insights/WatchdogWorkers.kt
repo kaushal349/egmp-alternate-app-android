@@ -114,10 +114,11 @@ class DriveStartSyncWorker(
         }
         val activeSession = storage.loadActiveDriveSession() ?: return Result.success()
 
+        // Use cached server status (forceUpdate=false) so background workers NEVER consume Hyundai's daily remote wake quota
         val snapshot = runCatching {
             val client = BluelinkFactory.createAndInit(config, storage, refreshAuth = false)
             if (client.loginFailed) return@runCatching null
-            client.getStatus(forceUpdate = true, noCache = true, includeLocation = false)
+            client.getStatus(forceUpdate = false, noCache = true, includeLocation = false)
         }.getOrNull() ?: return Result.success()
 
         val status = snapshot.status
@@ -167,16 +168,12 @@ class PostParkWatchdogWorker(
         }
 
         val watchdogSettings = storage.loadWatchdogSettings()
-        // Car just turned off — telematics modem is still awake, so forceUpdate=true gets LIVE
-        // SoC, odometer, and door/lock status instead of stale cached server data.
+        // Use cached server status (forceUpdate=false) so background workers NEVER burn Hyundai's daily remote wake limit;
+        // trip distance & mi/kWh come from our local 1.5s GNSS + IONIQ 5 physics model + Open-Meteo weather + OSRM fallback!
         val snapshotResult = runCatching {
             val client = BluelinkFactory.createAndInit(config, storage, refreshAuth = false)
             if (client.loginFailed) return@runCatching null
-            runCatching {
-                client.getStatus(forceUpdate = true, noCache = true, includeLocation = false)
-            }.getOrElse {
-                client.getStatus(forceUpdate = false, noCache = true, includeLocation = false)
-            }
+            client.getStatus(forceUpdate = false, noCache = true, includeLocation = false)
         }
         if (snapshotResult.isFailure) {
             // Still try OSRM road-distance refinement even if Bluelink is unreachable

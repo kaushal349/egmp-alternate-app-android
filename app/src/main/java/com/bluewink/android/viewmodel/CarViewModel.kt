@@ -89,7 +89,6 @@ data class CarUiState(
     val isDemo: Boolean = false,
     val isLoading: Boolean = false,
     val isRefreshing: Boolean = false,
-    val isAutoWaking: Boolean = false,
     val activeCommand: String? = null,
     val commandFeedback: CommandFeedback? = null,
     val error: String? = null,
@@ -125,14 +124,11 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     private var client: BluelinkClient? = null
     private var connectJob: Job? = null
     private var refreshJob: Job? = null
-    private var autoWakeLoopJob: Job? = null
     private var commandJob: Job? = null
     private var originSearchJob: Job? = null
     private var destSearchJob: Job? = null
     private var locateOriginJob: Job? = null
     private var routePlanJob: Job? = null
-    private var isAppInForeground: Boolean = false
-    private var lastWakeTriggeredMs: Long = 0L
 
     private val _uiState = MutableStateFlow(CarUiState())
     val uiState: StateFlow<CarUiState> = _uiState.asStateFlow()
@@ -175,8 +171,6 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun connect(config: AppConfig, forceFreshLogin: Boolean = true) {
         connectJob?.cancel()
         refreshJob?.cancel()
-        autoWakeLoopJob?.cancel()
-        autoWakeLoopJob = null
         commandJob?.cancel()
         connectJob = viewModelScope.launch {
             storage.saveConfig(config)
@@ -187,7 +181,6 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                     climateSettings = syncedClimate,
                     isLoading = true,
                     isRefreshing = false,
-                    isAutoWaking = false,
                     activeCommand = null,
                     error = null,
                     carOptions = emptyList(),
@@ -250,14 +243,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 recordStatusTelemetry(snapshot.status, isDemo = newClient.isDemo)
-
-                // Immediately wake vehicle on app open and keep refreshing every 1 min while open
-                if (!newClient.isDemo) {
-                    if (!forceFreshLogin) {
-                        refreshStatus(forceWake = true, includeLocation = true, silentAutoWake = true)
-                    }
-                    startAutoWakeLoopIfConnected()
-                }
+                // Keep cached local status on app open — never auto-wake the vehicle to preserve Hyundai's daily remote quota
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -288,57 +274,24 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         connect(withoutVin, forceFreshLogin = true)
     }
 
-    fun onAppForegroundChanged(inForeground: Boolean) {
-        isAppInForeground = inForeground
-        if (!inForeground) {
-            autoWakeLoopJob?.cancel()
-            autoWakeLoopJob = null
-            return
-        }
-        startAutoWakeLoopIfConnected()
-    }
-
-    private fun startAutoWakeLoopIfConnected() {
-        autoWakeLoopJob?.cancel()
-        if (!isAppInForeground) return
-        autoWakeLoopJob = viewModelScope.launch {
-            while (true) {
-                val s = _uiState.value
-                if (s.isConnected && !s.isDemo && client != null) {
-                    val now = System.currentTimeMillis()
-                    val elapsed = now - lastWakeTriggeredMs
-                    if (lastWakeTriggeredMs == 0L || elapsed >= AUTO_WAKE_MIN_GAP_MS) {
-                        refreshStatus(forceWake = true, includeLocation = true, silentAutoWake = true)
-                    }
-                }
-                delay(AUTO_WAKE_INTERVAL_MS)
-            }
-        }
-    }
-
     fun refreshStatus(
         forceWake: Boolean = false,
         includeLocation: Boolean = false,
         fromPullToRefresh: Boolean = false,
-        silentAutoWake: Boolean = false,
     ) {
         val activeClient = client ?: return
         val currentState = _uiState.value
-        // Prevent overlapping cellular wakes (e.g. pulling down or auto-wake tick while a wake is already in flight)
-        if (forceWake && (currentState.isLoading || currentState.isRefreshing || currentState.isAutoWaking)) {
+        // Prevent overlapping cellular wakes while one is already in flight
+        if (forceWake && (currentState.isLoading || currentState.isRefreshing)) {
             return
-        }
-        if (forceWake) {
-            lastWakeTriggeredMs = System.currentTimeMillis()
         }
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
-                    isRefreshing = fromPullToRefresh || (!forceWake && !silentAutoWake),
-                    isLoading = forceWake && !fromPullToRefresh && !silentAutoWake,
-                    isAutoWaking = silentAutoWake,
-                    error = if (silentAutoWake) it.error else null,
+                    isRefreshing = fromPullToRefresh || !forceWake,
+                    isLoading = forceWake && !fromPullToRefresh,
+                    error = null,
                 )
             }
             try {
@@ -347,16 +300,12 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                     noCache = true,
                     includeLocation = includeLocation,
                 )
-                if (forceWake) {
-                    lastWakeTriggeredMs = System.currentTimeMillis()
-                }
                 _uiState.update {
                     it.copy(
                         car = snapshot.car,
                         status = snapshot.status,
                         isRefreshing = false,
                         isLoading = false,
-                        isAutoWaking = false,
                         error = null,
                     )
                 }
@@ -368,7 +317,6 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isRefreshing = false,
                         isLoading = false,
-                        isAutoWaking = false,
                         error = ErrorMessages.friendly(e),
                     )
                 }
@@ -465,8 +413,6 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         if (!hasAccount) {
             connectJob?.cancel()
             refreshJob?.cancel()
-            autoWakeLoopJob?.cancel()
-            autoWakeLoopJob = null
             commandJob?.cancel()
             client = null
             storage.clearSession()
@@ -489,7 +435,6 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                 isDemo = if (hasAccount) it.isDemo else false,
                 isLoading = if (hasAccount) it.isLoading else false,
                 isRefreshing = if (hasAccount) it.isRefreshing else false,
-                isAutoWaking = if (hasAccount) it.isAutoWaking else false,
                 activeCommand = if (hasAccount) it.activeCommand else null,
             )
         }
@@ -597,9 +542,6 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun disconnectAndReset() {
         connectJob?.cancel()
         refreshJob?.cancel()
-        autoWakeLoopJob?.cancel()
-        autoWakeLoopJob = null
-        lastWakeTriggeredMs = 0L
         commandJob?.cancel()
         originSearchJob?.cancel()
         destSearchJob?.cancel()
@@ -1275,10 +1217,5 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
             passengerSeat = saved?.passengerSeat ?: 0,
             steering = saved?.steering ?: false,
         )
-    }
-
-    companion object {
-        private const val AUTO_WAKE_INTERVAL_MS = 60_000L
-        private const val AUTO_WAKE_MIN_GAP_MS = 15_000L
     }
 }

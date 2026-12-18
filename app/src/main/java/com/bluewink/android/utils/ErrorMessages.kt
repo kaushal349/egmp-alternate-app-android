@@ -2,6 +2,8 @@ package com.bluewink.android.utils
 
 object ErrorMessages {
     private val patterns: List<Pair<Regex, String>> = listOf(
+        Regex("exceeded.*daily.*limit|daily.*remote.*limit", RegexOption.IGNORE_CASE) to
+            "Hyundai daily remote wake limit reached (resets automatically within 24h). Offline GPS, Parking, and Trip features still work!",
         Regex("unable to resolve host|failed to connect|network|unreachable", RegexOption.IGNORE_CASE) to
             "Unable to reach server. Check your internet connection.",
         Regex("timeout|timed out", RegexOption.IGNORE_CASE) to
@@ -20,6 +22,9 @@ object ErrorMessages {
 
     fun friendly(error: Throwable): String {
         val msg = error.message?.trim().orEmpty()
+        if (Regex("exceeded.*daily.*limit|daily.*remote.*limit", RegexOption.IGNORE_CASE).containsMatchIn(msg)) {
+            return "Hyundai daily remote wake limit reached (resets automatically within 24h). Offline GPS, Parking, and Trip features still work!"
+        }
         // Keep concise, safe HTTP diagnostics for retrieve/send failures so issues are actionable
         if ((msg.startsWith("Failed to retrieve ", ignoreCase = true) ||
                 msg.startsWith("Failed to send ", ignoreCase = true)) &&
