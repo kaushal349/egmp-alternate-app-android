@@ -13,6 +13,7 @@ import com.bluewink.android.model.AuthConfig
 import com.bluewink.android.model.BluelinkStatus
 import com.bluewink.android.model.ChargeAlertState
 import com.bluewink.android.model.MaintenanceItem
+import com.bluewink.android.model.TripRecord
 import com.bluewink.android.model.TwelveVoltSample
 import com.bluewink.android.model.WatchdogSettings
 import com.bluewink.android.security.BluewinkBackupPayload
