@@ -86,12 +86,12 @@ object TripPathFilter {
 object EvPhysicsEnergyModel {
     private const val VEHICLE_MASS_KG = 2_080.0
     private const val AIR_DENSITY = 1.225
-    private const val CD_AREA_M2 = 0.71
-    private const val ROLLING_RESISTANCE = 0.0080
+    private const val CD_AREA_M2 = 0.70
+    private const val ROLLING_RESISTANCE = 0.0098
     private const val GRAVITY = 9.81
-    private const val DRIVETRAIN_EFFICIENCY = 0.90
+    private const val DRIVETRAIN_EFFICIENCY = 0.87
     private const val REGEN_EFFICIENCY = 0.70
-    private const val BASE_ELECTRONICS_WATTS = 350.0
+    private const val BASE_ELECTRONICS_WATTS = 520.0
     private const val JOULES_PER_KWH = 3_600_000.0
 
     fun segmentEnergyKwh(
