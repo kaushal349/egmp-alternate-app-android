@@ -29,7 +29,6 @@ import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.LocalParking
 import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -66,7 +65,6 @@ import androidx.navigation.compose.rememberNavController
 import com.bluewink.android.insights.WatchdogNotificationHelper
 import com.bluewink.android.model.DarkModePreference
 import com.bluewink.android.parking.ParkingNotificationHelper
-import com.bluewink.android.ui.screens.CommandsScreen
 import com.bluewink.android.ui.screens.DriveScreen
 import com.bluewink.android.ui.screens.ParkingScreen
 import com.bluewink.android.ui.screens.SettingsScreen
@@ -109,7 +107,6 @@ private enum class NavTab(val route: String, val label: String, val icon: ImageV
     STATUS("status", "Status", Icons.Rounded.DirectionsCar),
     PARKING("parking", "Parking", Icons.Rounded.LocalParking),
     DRIVE("drive", "Drive", Icons.Rounded.Route),
-    COMMANDS("commands", "Controls", Icons.Rounded.Tune),
     SETTINGS("settings", "Settings", Icons.Rounded.Settings),
 }
 
@@ -282,23 +279,6 @@ fun BluewinkApp(
                     onClearRoutePlan = { viewModel.clearRoutePlan() },
                 )
             }
-            composable(NavTab.COMMANDS.route) {
-                CommandsScreen(
-                    state = state,
-                    onOpenSettings = { navigateTo(NavTab.SETTINGS) },
-                    onLock = { viewModel.sendLock() },
-                    onUnlock = { viewModel.sendUnlock() },
-                    onStartCharge = { viewModel.sendStartCharge() },
-                    onStopCharge = { viewModel.sendStopCharge() },
-                    onUpdateClimate = { viewModel.updateClimateSettings(it) },
-                    onStartClimate = { viewModel.sendClimateOn(it) },
-                    onStopClimate = { viewModel.sendClimateOff() },
-                    onSetChargeLimit = { viewModel.sendSetChargeLimit(it) },
-                    onFlashLights = { viewModel.sendFlashLights() },
-                    onHornAndLights = { viewModel.sendHornAndLights() },
-                    onClearFeedback = { viewModel.clearCommandFeedback() },
-                )
-            }
             composable(NavTab.SETTINGS.route) {
                 SettingsScreen(
                     state = state,
@@ -309,8 +289,11 @@ fun BluewinkApp(
                     onUpdatePreferences = { t, d -> viewModel.updatePreferences(t, d) },
                     onUpdateTheme = { theme, mode -> viewModel.updateTheme(theme, mode) },
                     onUpdateLicensePlate = { viewModel.updateLicensePlate(it) },
-                    onExportBackup = { pass -> viewModel.buildEncryptedBackup(pass) },
-                    onRestoreBackup = { raw, pass -> viewModel.restoreFromEncryptedBackup(raw, pass) },
+                    onLinkGoogleDriveDb = { uri, pass -> viewModel.linkAndSyncGoogleDriveDb(uri, pass) },
+                    onRestoreGoogleDriveDb = { uri, raw, pass -> viewModel.restoreFromEncryptedBackup(raw, pass, linkedDriveUri = uri) },
+                    onSyncCloudDriveNow = { viewModel.syncCloudDriveNow() },
+                    onSetCloudAutoSync = { viewModel.setCloudAutoSyncEnabled(it) },
+                    onUnlinkCloudDrive = { viewModel.unlinkCloudDriveDb() },
                     onResetAll = { viewModel.disconnectAndReset() },
                 )
             }

@@ -254,6 +254,12 @@ data class ActiveDriveSession(
     val lastTrackedLatitude: Double? = null,
     val lastTrackedLongitude: Double? = null,
     val gpsPointsCount: Int = 0,
+    val physicsEnergyKwh: Double = 0.0,
+    val elevationGainMeters: Double = 0.0,
+    val elevationLossMeters: Double = 0.0,
+    val lastAltitudeMeters: Double? = null,
+    val lastSpeedMps: Float? = null,
+    val climateOnAtStart: Boolean? = null,
 )
 
 @Serializable
@@ -278,6 +284,18 @@ data class TripRecord(
     val endLongitude: Double? = null,
     val distanceSource: String = "GPS",
     val gpsPointsCount: Int = 0,
+    val physicsEnergyKwh: Double? = null,
+    val efficiencySource: String? = null,
+    val climateOnAtStart: Boolean? = null,
+)
+
+@Serializable
+data class CloudSyncConfig(
+    val driveFileUri: String = "",
+    val driveFileName: String = "",
+    val autoSyncEnabled: Boolean = false,
+    val lastSyncedAtMs: Long = 0L,
+    val lastSyncStatus: String = "",
 )
 
 @Serializable
@@ -291,6 +309,14 @@ data class MaintenanceItem(
 )
 
 @Serializable
+enum class HvacClimateMode(val label: String) {
+    AUTO("Auto (Weather)"),
+    OFF("Off"),
+    AC("A/C Cooling"),
+    HEAT("Heating"),
+}
+
+@Serializable
 data class WatchdogSettings(
     val lockWatchdogEnabled: Boolean = true,
     val chargeTargetAlertEnabled: Boolean = true,
@@ -302,6 +328,8 @@ data class WatchdogSettings(
     val electricityRatePerKwh: Double = 0.22,
     val gasPricePerGallon: Double = 4.50,
     val batteryCapacityKwh: Double = 77.4,
+    val hvacMode: HvacClimateMode = HvacClimateMode.AUTO,
+    val hvacFanSpeed: Int = 3,
 )
 
 @Serializable

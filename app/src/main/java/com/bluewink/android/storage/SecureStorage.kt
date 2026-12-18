@@ -12,6 +12,7 @@ import com.bluewink.android.model.AppConfig
 import com.bluewink.android.model.CachedSession
 import com.bluewink.android.model.ChargeAlertState
 import com.bluewink.android.model.ClimateSettings
+import com.bluewink.android.model.CloudSyncConfig
 import com.bluewink.android.model.MaintenanceItem
 import com.bluewink.android.model.ParkedSpot
 import com.bluewink.android.model.ParkingSettings
@@ -146,6 +147,7 @@ class BluewinkStorage(private val store: KeyValueStore) {
     fun saveWatchdogSettings(settings: WatchdogSettings) = encode(KEY_WATCHDOG_SETTINGS, settings)
 
     fun loadTwelveVoltHistory(): List<TwelveVoltSample> = decode<List<TwelveVoltSample>>(KEY_TWELVE_VOLT_HISTORY).orEmpty()
+    fun saveTwelveVoltHistory(samples: List<TwelveVoltSample>) = encode(KEY_TWELVE_VOLT_HISTORY, samples.takeLast(120))
     @Synchronized
     fun appendTwelveVoltSample(sample: TwelveVoltSample, maxEntries: Int = 60): List<TwelveVoltSample> {
         if (sample.percent !in 1..100) return loadTwelveVoltHistory()
@@ -184,6 +186,15 @@ class BluewinkStorage(private val store: KeyValueStore) {
     fun loadChargeAlertState(): ChargeAlertState = decode(KEY_CHARGE_ALERT_STATE) ?: ChargeAlertState()
     fun saveChargeAlertState(state: ChargeAlertState) = encode(KEY_CHARGE_ALERT_STATE, state)
 
+    fun loadCloudSyncConfig(): CloudSyncConfig = decode(KEY_CLOUD_SYNC_CONFIG) ?: CloudSyncConfig()
+    fun saveCloudSyncConfig(config: CloudSyncConfig) = encode(KEY_CLOUD_SYNC_CONFIG, config)
+    fun loadCloudSyncPassphrase(): String? = store.getString(KEY_CLOUD_SYNC_PASSPHRASE)
+    fun saveCloudSyncPassphrase(passphrase: String) = store.putString(KEY_CLOUD_SYNC_PASSPHRASE, passphrase)
+    fun clearCloudSync() {
+        store.remove(KEY_CLOUD_SYNC_CONFIG)
+        store.remove(KEY_CLOUD_SYNC_PASSPHRASE)
+    }
+
     fun clearAll() {
         clearSession()
         clearConfig()
@@ -192,6 +203,7 @@ class BluewinkStorage(private val store: KeyValueStore) {
         clearParkingHistory()
         clearActiveDriveSession()
         clearTripHistory()
+        clearCloudSync()
         store.remove(KEY_PARKING_SETTINGS)
         store.remove(KEY_WATCHDOG_SETTINGS)
         store.remove(KEY_TWELVE_VOLT_HISTORY)
@@ -232,6 +244,8 @@ class BluewinkStorage(private val store: KeyValueStore) {
         const val KEY_TRIP_HISTORY = "bluewink_trip_history"
         const val KEY_MAINTENANCE_ITEMS = "bluewink_maintenance_items"
         const val KEY_CHARGE_ALERT_STATE = "bluewink_charge_alert_state"
+        const val KEY_CLOUD_SYNC_CONFIG = "bluewink_cloud_sync_config"
+        const val KEY_CLOUD_SYNC_PASSPHRASE = "bluewink_cloud_sync_passphrase"
 
         fun defaultIoniq5MaintenanceItems(): List<MaintenanceItem> = listOf(
             MaintenanceItem(

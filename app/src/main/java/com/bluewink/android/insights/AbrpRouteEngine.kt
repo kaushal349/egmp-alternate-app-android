@@ -163,6 +163,26 @@ object AbrpRouteEngine {
         }
     }
 
+    suspend fun fetchAmbientTempCelsius(lat: Double, lon: Double): Double? = withContext(Dispatchers.IO) {
+        val url = String.format(
+            Locale.US,
+            "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m",
+            lat,
+            lon,
+        )
+        val resp = try {
+            executeGet(url)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@withContext null
+        }
+        if (resp.code !in 200..299 || resp.body.isNullOrBlank()) return@withContext null
+        val root = runCatching { json.parseToJsonElement(resp.body) as? JsonObject }.getOrNull() ?: return@withContext null
+        val current = root["current"] as? JsonObject ?: return@withContext null
+        current["temperature_2m"]?.asDoubleOrNull()
+    }
+
     suspend fun fetchDrivingDistanceMiles(
         startLat: Double,
         startLon: Double,

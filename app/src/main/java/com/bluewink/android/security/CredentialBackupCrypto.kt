@@ -2,7 +2,10 @@ package com.bluewink.android.security
 
 import com.bluewink.android.model.AppConfig
 import com.bluewink.android.model.MaintenanceItem
+import com.bluewink.android.model.ParkedSpot
 import com.bluewink.android.model.ParkingSettings
+import com.bluewink.android.model.TripRecord
+import com.bluewink.android.model.TwelveVoltSample
 import com.bluewink.android.model.WatchdogSettings
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -17,11 +20,16 @@ import javax.crypto.spec.SecretKeySpec
 
 @Serializable
 data class BluewinkBackupPayload(
-    val version: Int = 1,
+    val version: Int = 2,
     val config: AppConfig,
     val parkingSettings: ParkingSettings = ParkingSettings(),
     val watchdogSettings: WatchdogSettings = WatchdogSettings(),
     val maintenanceItems: List<MaintenanceItem> = emptyList(),
+    val tripHistory: List<TripRecord> = emptyList(),
+    val twelveVoltHistory: List<TwelveVoltSample> = emptyList(),
+    val activeParkedSpot: ParkedSpot? = null,
+    val parkingHistory: List<ParkedSpot> = emptyList(),
+    val exportedAtMs: Long = 0L,
 )
 
 @Serializable

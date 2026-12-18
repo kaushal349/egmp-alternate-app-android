@@ -116,6 +116,7 @@ import com.bluewink.android.insights.TwelveVoltHealthStatus
 import com.bluewink.android.insights.WeatherCondition
 import com.bluewink.android.ui.components.RoutePlannerMapCard
 import com.bluewink.android.model.DistanceUnit
+import com.bluewink.android.model.HvacClimateMode
 import com.bluewink.android.model.MaintenanceItem
 import com.bluewink.android.model.TempUnit
 import com.bluewink.android.model.TripRecord
@@ -1407,7 +1408,11 @@ private fun TripItemCard(trip: TripRecord, distanceUnit: DistanceUnit) {
                 } else {
                     ""
                 }
-                val sourceTag = trip.distanceSource.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                val sourceParts = listOfNotNull(
+                    trip.distanceSource.takeIf { it.isNotBlank() },
+                    trip.efficiencySource?.takeIf { it.isNotBlank() },
+                ).joinToString(" • ")
+                val sourceTag = if (sourceParts.isNotBlank()) " • $sourceParts" else ""
                 Text(
                     text = socLine + formatTripTimestamp(trip.endedAtMs) + sourceTag,
                     style = MaterialTheme.typography.bodySmall,
@@ -1863,7 +1868,7 @@ private fun MaintenanceRow(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun EnergyRatesBottomSheet(
     settings: WatchdogSettings,
@@ -1873,6 +1878,8 @@ private fun EnergyRatesBottomSheet(
     var elecRate by remember { mutableStateOf(String.format(Locale.US, "%.2f", settings.electricityRatePerKwh)) }
     var gasPrice by remember { mutableStateOf(String.format(Locale.US, "%.2f", settings.gasPricePerGallon)) }
     var packKwh by remember { mutableStateOf(String.format(Locale.US, "%.1f", settings.batteryCapacityKwh)) }
+    var hvacMode by remember { mutableStateOf(settings.hvacMode) }
+    var fanSpeed by remember { mutableFloatStateOf(settings.hvacFanSpeed.coerceIn(1, 8).toFloat()) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -1883,7 +1890,40 @@ private fun EnergyRatesBottomSheet(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text("Energy & Savings Rates", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("Energy Rates & Climate (HVAC)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text(
+                text = "Typical A/C / Heating & fan speed used to estimate cabin HVAC draw on short drives (longer drives also blend real Bluelink battery % drop).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text("Climate Mode", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                HvacClimateMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = hvacMode == mode,
+                        onClick = { hvacMode = mode },
+                        label = { Text(mode.label) },
+                    )
+                }
+            }
+            if (hvacMode != HvacClimateMode.OFF) {
+                Column {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text("Typical Blower Fan Speed", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("Level ${fanSpeed.roundToInt()} / 8", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = fanSpeed,
+                        onValueChange = { fanSpeed = it },
+                        valueRange = 1f..8f,
+                        steps = 6,
+                    )
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             OutlinedTextField(
                 value = elecRate,
                 onValueChange = { elecRate = it },
@@ -1903,7 +1943,7 @@ private fun EnergyRatesBottomSheet(
             OutlinedTextField(
                 value = packKwh,
                 onValueChange = { packKwh = it },
-                label = { Text("Usable battery size (kWh, IONIQ 5 = 77.4)") },
+                label = { Text("Battery size (kWh gross, IONIQ 5 = 77.4)") },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
@@ -1915,6 +1955,8 @@ private fun EnergyRatesBottomSheet(
                             electricityRatePerKwh = elecRate.toDoubleOrNull()?.coerceIn(0.01, 2.0) ?: settings.electricityRatePerKwh,
                             gasPricePerGallon = gasPrice.toDoubleOrNull()?.coerceIn(1.0, 15.0) ?: settings.gasPricePerGallon,
                             batteryCapacityKwh = packKwh.toDoubleOrNull()?.coerceIn(30.0, 150.0) ?: settings.batteryCapacityKwh,
+                            hvacMode = hvacMode,
+                            hvacFanSpeed = fanSpeed.roundToInt().coerceIn(1, 8),
                         ),
                     )
                 },
@@ -1923,7 +1965,7 @@ private fun EnergyRatesBottomSheet(
                     .height(50.dp),
                 shape = RoundedCornerShape(100.dp),
             ) {
-                Text("Save Rates", fontWeight = FontWeight.SemiBold)
+                Text("Save Settings", fontWeight = FontWeight.SemiBold)
             }
             Spacer(modifier = Modifier.height(16.dp))
         }

@@ -250,20 +250,45 @@ object EvInsightsCalculator {
         endLongitude: Double? = null,
         distanceSource: String = "GPS",
         gpsPointsCount: Int = 0,
+        physicsEnergyKwh: Double? = null,
+        climateOnAtStart: Boolean? = null,
     ): TripRecord {
         val safeMiles = distanceMiles.coerceAtLeast(0.0)
+        // Usable pack capacity (~95.5% of gross 77.4 kWh = 73.9 kWh usable on 2024 IONIQ 5)
+        val usableBatteryKwh = settings.batteryCapacityKwh * 0.955
         val socUsed = if (startSoc != null && endSoc != null && startSoc > endSoc) {
             startSoc - endSoc
         } else {
             null
         }
-        val energyUsedKwh = socUsed?.let { (it / 100.0) * settings.batteryCapacityKwh }
-        val efficiency = if (energyUsedKwh != null && energyUsedKwh > 0.25 && safeMiles >= 0.5) {
-            (safeMiles / energyUsedKwh).coerceIn(0.8, 8.0)
+        val socEnergyKwh = socUsed?.let { (it / 100.0) * usableBatteryKwh }
+        val validPhysicsKwh = physicsEnergyKwh?.takeIf { it > 0.08 && safeMiles >= 0.4 }
+
+        // Fuse physics energy (immune to Bluelink +/-1% integer SoC rounding on short/medium trips)
+        // with real Bluelink SoC energy (which dominates on longer trips where >= 5% SoC is used).
+        val (resolvedEnergyKwh, efficiencySource) = when {
+            validPhysicsKwh != null && socEnergyKwh != null && socUsed >= 5.0 -> {
+                val socWeight = ((socUsed - 5.0) / 15.0).coerceIn(0.0, 0.70)
+                // Guard against stale pre-drive SoC skewing the blend by >45%
+                val ratio = socEnergyKwh / validPhysicsKwh
+                if (ratio in 0.55..1.45) {
+                    val blended = (socEnergyKwh * socWeight) + (validPhysicsKwh * (1.0 - socWeight))
+                    blended to "Bluelink + Physics"
+                } else {
+                    validPhysicsKwh to "Drive Physics"
+                }
+            }
+            validPhysicsKwh != null -> validPhysicsKwh to "Drive Physics"
+            socEnergyKwh != null && socUsed >= 2.0 -> socEnergyKwh to "Car SoC"
+            else -> null to null
+        }
+
+        val efficiency = if (resolvedEnergyKwh != null && resolvedEnergyKwh > 0.12 && safeMiles >= 0.5) {
+            (safeMiles / resolvedEnergyKwh).coerceIn(1.2, 7.2)
         } else {
             null
         }
-        val estimatedKwhForCost = energyUsedKwh ?: (safeMiles / 3.2)
+        val estimatedKwhForCost = resolvedEnergyKwh ?: (safeMiles / 3.6)
         val evCost = if (safeMiles >= 0.3) estimatedKwhForCost * settings.electricityRatePerKwh else null
         val equivalentGasCost = if (safeMiles >= 0.3) (safeMiles / COMPARABLE_GAS_SUV_MPG) * settings.gasPricePerGallon else null
         val savings = if (evCost != null && equivalentGasCost != null) {
@@ -281,7 +306,7 @@ object EvInsightsCalculator {
             endSoc = endSoc,
             startOdometer = startOdometer,
             startOdometerUnit = startOdometerUnit,
-            energyUsedKwh = energyUsedKwh,
+            energyUsedKwh = resolvedEnergyKwh,
             efficiencyMiPerKwh = efficiency,
             estimatedCostUsd = evCost,
             gasSavingsUsd = savings,
@@ -293,6 +318,9 @@ object EvInsightsCalculator {
             endLongitude = endLongitude,
             distanceSource = distanceSource,
             gpsPointsCount = gpsPointsCount,
+            physicsEnergyKwh = validPhysicsKwh,
+            efficiencySource = efficiencySource,
+            climateOnAtStart = climateOnAtStart,
         )
     }
 

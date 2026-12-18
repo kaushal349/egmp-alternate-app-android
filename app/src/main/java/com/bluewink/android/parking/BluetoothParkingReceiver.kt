@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.CancellationSignal
 import com.bluewink.android.insights.DriveTripTrackerService
 import com.bluewink.android.insights.EvInsightsCalculator
+import com.bluewink.android.insights.EvPhysicsEnergyModel
 import com.bluewink.android.insights.TrackedDriveSnapshot
 import com.bluewink.android.insights.TripPathFilter
 import com.bluewink.android.insights.WatchdogScheduler
@@ -20,6 +21,7 @@ import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.ParkedSpot
 import com.bluewink.android.model.ParkingTriggerSource
 import com.bluewink.android.storage.BluewinkStorage
+import com.bluewink.android.storage.CloudDriveSyncManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -177,6 +179,7 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         }
 
         finalizeDriveTripIfPresent(storage, location, tracked, deviceName)
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(context, delaySeconds = 8L)
 
         val watchdogSettings = storage.loadWatchdogSettings()
         if (watchdogSettings.lockWatchdogEnabled ||
@@ -216,33 +219,41 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         val watchdogSettings = storage.loadWatchdogSettings()
         if (watchdogSettings.autoTripLogEnabled) {
             val existing = storage.loadActiveDriveSession()
-            val sessionId = if (existing == null || (now - existing.startedAtMs) > 6 * 60 * 60_000L) {
+            val isNewSession = existing == null || (now - existing.startedAtMs) > 6 * 60 * 60_000L
+            val sessionId = if (isNewSession) UUID.randomUUID().toString() else existing!!.id
+            if (isNewSession) {
                 val cachedSession = storage.loadSession()
                 val sessionFresh = cachedSession != null &&
                     (now - cachedSession.status.lastStatusCheckMs) <= MAX_CACHED_STATUS_AGE_MS
                 val config = storage.loadConfig()
-                val startLoc = captureBestOfflineLocation(context, timeoutMs = 2_500L)
-                val newId = UUID.randomUUID().toString()
                 storage.saveActiveDriveSession(
                     ActiveDriveSession(
-                        id = newId,
+                        id = sessionId,
                         startedAtMs = now,
                         startOdometer = if (sessionFresh) cachedSession?.status?.odometer ?: 0 else 0,
                         startSoc = if (sessionFresh) cachedSession?.status?.soc?.takeIf { it > 0.0 } else null,
-                        startLatitude = startLoc?.latitude,
-                        startLongitude = startLoc?.longitude,
                         distanceUnit = config?.distanceUnit ?: DistanceUnit.MI,
                         deviceName = deviceName,
                     ),
                 )
-                // Capture live starting SoC & odometer while car is ON (HV battery powers 12V -> zero 12V drain)
-                WatchdogScheduler.scheduleDriveStartSync(context, delaySeconds = 20L)
-                newId
-            } else {
-                existing.id
             }
-            // Start live GPS road-path recording while driving (auto-stops on park)
+            // Start live 1.5s GNSS road-path & physics recording IMMEDIATELY before waiting on any cold fix
             DriveTripTrackerService.startForSession(context, sessionId)
+            if (isNewSession) {
+                WatchdogScheduler.scheduleDriveStartSync(context, delaySeconds = 20L)
+                val startLoc = captureBestOfflineLocation(context, timeoutMs = 2_500L)
+                if (startLoc != null) {
+                    val latest = storage.loadActiveDriveSession()
+                    if (latest != null && latest.id == sessionId && latest.startLatitude == null) {
+                        storage.saveActiveDriveSession(
+                            latest.copy(
+                                startLatitude = startLoc.latitude,
+                                startLongitude = startLoc.longitude,
+                            ),
+                        )
+                    }
+                }
+            }
         }
 
         ParkingEventBus.notifyUpdated()
@@ -264,24 +275,34 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
         val durationMs = now - session.startedAtMs
         if (durationMs < 60_000L) return
 
-        // Merge in-memory live GPS path with persisted session meters + final leg to park location
+        // Merge in-memory live GPS path & physics energy with persisted session + final leg to park location
         var pathMeters = maxOf(tracked.trackedMeters, session.trackedMeters)
+        var physicsKwh = maxOf(tracked.physicsEnergyKwh, session.physicsEnergyKwh)
         val totalPoints = maxOf(tracked.pointsCount, session.gpsPointsCount)
         val lastLat = tracked.lastLatitude ?: session.lastTrackedLatitude
         val lastLon = tracked.lastLongitude ?: session.lastTrackedLongitude
         if (lastLat != null && lastLon != null && endLocation != null) {
+            val prevTime = if (tracked.lastFixTimeMs > 0L) tracked.lastFixTimeMs else session.startedAtMs
             val tail = TripPathFilter.acceptStepMeters(
                 prevLat = lastLat,
                 prevLon = lastLon,
-                prevTimeMs = if (tracked.lastFixTimeMs > 0L) tracked.lastFixTimeMs else session.startedAtMs,
+                prevTimeMs = prevTime,
                 newLat = endLocation.latitude,
                 newLon = endLocation.longitude,
                 newTimeMs = now,
-                accuracyMeters = if (endLocation.hasAccuracy()) endLocation.accuracy else 25f,
+                accuracyMeters = if (endLocation.hasAccuracy()) endLocation.accuracy else 22f,
                 reportedSpeedMps = if (endLocation.hasSpeed()) endLocation.speed else null,
             )
             if (tail != null) {
                 pathMeters += tail
+                val tailDt = ((now - prevTime) / 1000.0).coerceAtLeast(0.5)
+                physicsKwh = (physicsKwh + EvPhysicsEnergyModel.segmentEnergyKwh(
+                    distMeters = tail,
+                    dtSec = tailDt,
+                    prevSpeedMps = session.lastSpeedMps?.toDouble(),
+                    newSpeedMps = if (endLocation.hasSpeed()) endLocation.speed.toDouble() else null,
+                    deltaAltitudeMeters = 0.0,
+                )).coerceAtLeast(0.0)
             }
         }
 
@@ -327,6 +348,8 @@ class BluetoothParkingReceiver : BroadcastReceiver() {
             endLongitude = endLocation?.longitude,
             distanceSource = initialSource,
             gpsPointsCount = totalPoints,
+            physicsEnergyKwh = physicsKwh.takeIf { it > 0.08 && usePath },
+            climateOnAtStart = session.climateOnAtStart,
         )
         storage.upsertTripRecord(trip)
     }

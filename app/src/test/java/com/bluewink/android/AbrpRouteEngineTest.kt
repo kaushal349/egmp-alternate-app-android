@@ -7,12 +7,14 @@ import com.bluewink.android.insights.ChargerNetworkFilter
 import com.bluewink.android.insights.ChargerSpeedTier
 import com.bluewink.android.insights.CruisingSpeed
 import com.bluewink.android.insights.EvInsightsCalculator
+import com.bluewink.android.insights.EvPhysicsEnergyModel
 import com.bluewink.android.insights.PlaceSuggestion
 import com.bluewink.android.insights.RoadRouteResult
 import com.bluewink.android.insights.RouteGeoPoint
 import com.bluewink.android.insights.TripPathFilter
 import com.bluewink.android.insights.WeatherCondition
 import com.bluewink.android.model.DistanceUnit
+import com.bluewink.android.model.HvacClimateMode
 import com.bluewink.android.model.TempUnit
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
@@ -344,5 +346,38 @@ class AbrpRouteEngineTest {
         )
         assertEquals(8.7, d3, 0.01)
         assertEquals("Road Route", s3)
+    }
+
+    @Test
+    fun physicsModelProducesRealisticSuburbanVsHighwayEfficiencyAndHvacFanScaling() {
+        // 10 mi suburban drive @ 38 mph (17.0 m/s), 1.5s steps (~25.5m/step)
+        val suburbanSteps = 630
+        var suburbanKwh = 0.0
+        repeat(suburbanSteps) {
+            suburbanKwh += EvPhysicsEnergyModel.segmentEnergyKwh(25.5, 1.5, 17.0, 17.0, 0.0)
+        }
+        val suburbanMiles = (suburbanSteps * 25.5) / 1609.344
+        val suburbanEff = suburbanMiles / suburbanKwh
+        assertTrue("Suburban ~38 mph IONIQ 5 should be ~4.3-5.8 mi/kWh (got $suburbanEff)", suburbanEff in 4.2..6.2)
+
+        // 10 mi highway drive @ 70 mph (31.3 m/s), 1.5s steps (~47.0m/step)
+        val hwySteps = 342
+        var hwyKwh = 0.0
+        repeat(hwySteps) {
+            hwyKwh += EvPhysicsEnergyModel.segmentEnergyKwh(47.0, 1.5, 31.3, 31.3, 0.0)
+        }
+        val hwyMiles = (hwySteps * 47.0) / 1609.344
+        val hwyEff = hwyMiles / hwyKwh
+        assertTrue("Highway 70 mph IONIQ 5 should be ~3.0-3.7 mi/kWh (got $hwyEff)", hwyEff in 2.9..3.8)
+        assertTrue("Suburban efficiency must exceed highway efficiency", suburbanEff > hwyEff)
+
+        // Fan speed scaling: Fan 7 heating draws significantly more watts than Fan 2 heating
+        val lowFanW = EvPhysicsEnergyModel.estimateHvacExtraWatts(HvacClimateMode.HEAT, 2, 5.0, true)
+        val highFanW = EvPhysicsEnergyModel.estimateHvacExtraWatts(HvacClimateMode.HEAT, 7, 5.0, true)
+        assertTrue("Higher fan speed must draw more HVAC watts ($highFanW > $lowFanW)", highFanW > lowFanW * 1.5)
+
+        // Climate OFF via Bluelink on AUTO draws 0 extra watts
+        val offW = EvPhysicsEnergyModel.estimateHvacExtraWatts(HvacClimateMode.AUTO, 5, 5.0, false)
+        assertEquals(0.0, offW, 0.01)
     }
 }

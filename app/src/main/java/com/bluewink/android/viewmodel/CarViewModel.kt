@@ -1,6 +1,8 @@
 package com.bluewink.android.viewmodel
 
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.bluewink.android.api.ApiUtils
@@ -25,6 +27,7 @@ import com.bluewink.android.model.ChargeAlertState
 import com.bluewink.android.model.ChargeLimit
 import com.bluewink.android.model.ClimateRequest
 import com.bluewink.android.model.ClimateSettings
+import com.bluewink.android.model.CloudSyncConfig
 import com.bluewink.android.model.CommandResult
 import com.bluewink.android.model.DarkModePreference
 import com.bluewink.android.model.DistanceUnit
@@ -44,6 +47,7 @@ import com.bluewink.android.parking.ParkingTimerScheduler
 import com.bluewink.android.security.BluewinkBackupPayload
 import com.bluewink.android.security.CredentialBackupCrypto
 import com.bluewink.android.storage.BluewinkStorage
+import com.bluewink.android.storage.CloudDriveSyncManager
 import com.bluewink.android.utils.ErrorMessages
 import java.io.File
 import java.util.UUID
@@ -99,6 +103,9 @@ data class CarUiState(
     val twelveVoltHistory: List<TwelveVoltSample> = emptyList(),
     val tripHistory: List<TripRecord> = emptyList(),
     val maintenanceItems: List<MaintenanceItem> = emptyList(),
+    val cloudSyncConfig: CloudSyncConfig = CloudSyncConfig(),
+    val isSyncingCloud: Boolean = false,
+    val cloudSyncFeedback: String? = null,
     val planner: RoutePlannerUiState = RoutePlannerUiState(),
     val routePlan: AbrpRoutePlan? = null,
     val isPlanningRoute: Boolean = false,
@@ -140,6 +147,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         val saved12v = storage.loadTwelveVoltHistory()
         val savedTrips = storage.loadTripHistory()
         val savedMaintenance = storage.loadMaintenanceItems()
+        val savedCloudSync = storage.loadCloudSyncConfig()
         _uiState.update {
             it.copy(
                 config = savedConfig,
@@ -151,6 +159,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                 twelveVoltHistory = saved12v,
                 tripHistory = savedTrips,
                 maintenanceItems = savedMaintenance,
+                cloudSyncConfig = savedCloudSync,
             )
         }
         viewModelScope.launch {
@@ -405,6 +414,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         storage.saveConfig(updatedConfig)
         client?.updateConfig(updatedConfig)
         _uiState.update { it.copy(config = updatedConfig) }
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(getApplication())
     }
 
     fun updateLicensePlate(plate: String) {
@@ -413,29 +423,42 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         storage.saveConfig(updatedConfig)
         client?.updateConfig(updatedConfig)
         _uiState.update { it.copy(config = updatedConfig) }
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(getApplication())
     }
 
     fun buildEncryptedBackup(passphrase: String): Result<String> = runCatching {
-        val current = _uiState.value
-        val payload = BluewinkBackupPayload(
-            config = current.config.copy(licensePlate = current.config.licensePlate.trim()),
-            parkingSettings = current.parkingSettings,
-            watchdogSettings = current.watchdogSettings,
-            maintenanceItems = current.maintenanceItems,
-        )
+        val payload = CloudDriveSyncManager.buildFullPayload(storage)
         CredentialBackupCrypto.encrypt(payload, passphrase)
     }
 
-    fun restoreFromEncryptedBackup(encoded: String, passphrase: String): Result<Unit> = runCatching {
+    fun restoreFromEncryptedBackup(
+        encoded: String,
+        passphrase: String,
+        linkedDriveUri: Uri? = null,
+    ): Result<Unit> = runCatching {
+        val app = getApplication<Application>()
         val restored = CredentialBackupCrypto.decrypt(encoded, passphrase)
-        storage.saveConfig(restored.config)
-        storage.saveParkingSettings(restored.parkingSettings)
-        storage.saveWatchdogSettings(restored.watchdogSettings)
-        if (restored.maintenanceItems.isNotEmpty()) {
-            storage.saveMaintenanceItems(restored.maintenanceItems)
-        }
+        CloudDriveSyncManager.restoreFullPayload(storage, restored)
         val syncedClimate = resolveClimateSettings(_uiState.value.climateSettings, restored.config.tempUnit)
         storage.saveClimateSettings(syncedClimate)
+
+        // If restored directly from a Google Drive / SAF file, automatically re-link it for ongoing auto-sync!
+        var updatedCloudSync = storage.loadCloudSyncConfig()
+        if (linkedDriveUri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { app.contentResolver.takePersistableUriPermission(linkedDriveUri, flags) }
+            val name = CloudDriveSyncManager.resolveDisplayName(app, linkedDriveUri)
+            storage.saveCloudSyncPassphrase(passphrase)
+            updatedCloudSync = CloudSyncConfig(
+                driveFileUri = linkedDriveUri.toString(),
+                driveFileName = name,
+                autoSyncEnabled = true,
+                lastSyncedAtMs = System.currentTimeMillis(),
+                lastSyncStatus = "Restored (${restored.tripHistory.size} trips, ${restored.twelveVoltHistory.size} 12V pts)",
+            )
+            storage.saveCloudSyncConfig(updatedCloudSync)
+        }
+
         val hasAccount = restored.config.isDemo ||
             restored.config.auth.username.isNotBlank() ||
             restored.config.auth.refreshToken.isNotBlank()
@@ -454,7 +477,12 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                 climateSettings = syncedClimate,
                 parkingSettings = restored.parkingSettings,
                 watchdogSettings = restored.watchdogSettings,
-                maintenanceItems = restored.maintenanceItems.ifEmpty { it.maintenanceItems },
+                maintenanceItems = storage.loadMaintenanceItems(),
+                tripHistory = storage.loadTripHistory(),
+                twelveVoltHistory = storage.loadTwelveVoltHistory(),
+                activeParkedSpot = storage.loadActiveParkedSpot(),
+                parkingHistory = storage.loadParkingHistory(),
+                cloudSyncConfig = updatedCloudSync,
                 car = if (hasAccount) it.car else null,
                 status = if (hasAccount) it.status else null,
                 isConnected = if (hasAccount) it.isConnected else false,
@@ -467,6 +495,83 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (hasAccount) {
             connect(restored.config, forceFreshLogin = true)
+        }
+    }
+
+    fun linkAndSyncGoogleDriveDb(uri: Uri, passphrase: String) {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingCloud = true, cloudSyncFeedback = null) }
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { app.contentResolver.takePersistableUriPermission(uri, flags) }
+            val displayName = CloudDriveSyncManager.resolveDisplayName(app, uri)
+            val syncCfg = CloudSyncConfig(
+                driveFileUri = uri.toString(),
+                driveFileName = displayName,
+                autoSyncEnabled = true,
+                lastSyncedAtMs = 0L,
+                lastSyncStatus = "Syncing…",
+            )
+            storage.saveCloudSyncPassphrase(passphrase)
+            storage.saveCloudSyncConfig(syncCfg)
+            _uiState.update { it.copy(cloudSyncConfig = syncCfg) }
+
+            val result = CloudDriveSyncManager.syncToLinkedDriveFile(app)
+            val refreshedCfg = storage.loadCloudSyncConfig()
+            _uiState.update {
+                it.copy(
+                    isSyncingCloud = false,
+                    cloudSyncConfig = refreshedCfg,
+                    cloudSyncFeedback = if (result.isSuccess) {
+                        "Database synced to $displayName! Auto-sync is now ON."
+                    } else {
+                        result.exceptionOrNull()?.message ?: "Could not sync to Google Drive."
+                    },
+                )
+            }
+        }
+    }
+
+    fun syncCloudDriveNow() {
+        val app = getApplication<Application>()
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSyncingCloud = true, cloudSyncFeedback = null) }
+            val result = CloudDriveSyncManager.syncToLinkedDriveFile(app)
+            val refreshedCfg = storage.loadCloudSyncConfig()
+            _uiState.update {
+                it.copy(
+                    isSyncingCloud = false,
+                    cloudSyncConfig = refreshedCfg,
+                    cloudSyncFeedback = if (result.isSuccess) {
+                        "Synced all trips, 12V stats, and settings to Google Drive!"
+                    } else {
+                        result.exceptionOrNull()?.message ?: "Sync failed — try re-linking your Drive DB file."
+                    },
+                )
+            }
+        }
+    }
+
+    fun setCloudAutoSyncEnabled(enabled: Boolean) {
+        val updated = _uiState.value.cloudSyncConfig.copy(autoSyncEnabled = enabled)
+        storage.saveCloudSyncConfig(updated)
+        _uiState.update { it.copy(cloudSyncConfig = updated) }
+        if (enabled) {
+            CloudDriveSyncManager.scheduleAutoSyncIfEnabled(getApplication(), delaySeconds = 2L)
+        } else {
+            CloudDriveSyncManager.cancelPendingSync(getApplication())
+        }
+    }
+
+    fun unlinkCloudDriveDb() {
+        val app = getApplication<Application>()
+        CloudDriveSyncManager.cancelPendingSync(app)
+        storage.clearCloudSync()
+        _uiState.update {
+            it.copy(
+                cloudSyncConfig = CloudSyncConfig(),
+                cloudSyncFeedback = "Unlinked Google Drive database.",
+            )
         }
     }
 
@@ -507,6 +612,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         WatchdogScheduler.cancelDriveStartSync(app)
         WatchdogScheduler.cancelChargingMonitor(app)
         WatchdogScheduler.cancelPostParkCheck(app)
+        CloudDriveSyncManager.cancelPendingSync(app)
         runCatching { File(app.filesDir, "parking_photos").deleteRecursively() }
         storage.clearAll()
         client = null
@@ -539,6 +645,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
                 twelveVoltHistory = storage.loadTwelveVoltHistory(),
                 tripHistory = storage.loadTripHistory(),
                 maintenanceItems = storage.loadMaintenanceItems(),
+                cloudSyncConfig = storage.loadCloudSyncConfig(),
             )
         }
     }
@@ -720,6 +827,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
     fun updateParkingSettings(settings: ParkingSettings) {
         storage.saveParkingSettings(settings)
         _uiState.update { it.copy(parkingSettings = settings) }
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(getApplication())
     }
 
     fun clearParkingMessage() {
@@ -740,6 +848,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         } else if (_uiState.value.status?.isCharging == true && !_uiState.value.isDemo) {
             WatchdogScheduler.scheduleChargingMonitor(app, delayMinutes = 10L, fromSelf = false)
         }
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(app)
     }
 
     fun markMaintenanceCompleted(itemId: String, odometerMiles: Int) {
@@ -753,6 +862,7 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
         }
         storage.saveMaintenanceItems(updated)
         _uiState.update { it.copy(maintenanceItems = updated) }
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(getApplication())
     }
 
     fun addManualTrip(distanceMiles: Double, startSoc: Double?, endSoc: Double?) {
@@ -767,14 +877,17 @@ class CarViewModel(application: Application) : AndroidViewModel(application) {
             settings = _uiState.value.watchdogSettings,
             deviceName = _uiState.value.car?.nickName?.ifBlank { _uiState.value.car?.modelName } ?: "Manual Entry",
             pendingBluelinkSync = false,
+            distanceSource = "Manual",
         )
         val updated = storage.upsertTripRecord(trip)
         _uiState.update { it.copy(tripHistory = updated) }
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(getApplication())
     }
 
     fun clearTripHistory() {
         storage.clearTripHistory()
         _uiState.update { it.copy(tripHistory = emptyList()) }
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(getApplication())
     }
 
     private fun recordStatusTelemetry(status: BluelinkStatus, isDemo: Boolean) {

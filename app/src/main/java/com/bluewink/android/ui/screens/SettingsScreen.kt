@@ -1,5 +1,6 @@
 package com.bluewink.android.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -23,6 +24,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DirectionsCar
@@ -40,12 +44,14 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -79,8 +85,13 @@ import com.bluewink.android.model.DistanceUnit
 import com.bluewink.android.model.Manufacturer
 import com.bluewink.android.model.Region
 import com.bluewink.android.model.TempUnit
+import com.bluewink.android.storage.CloudDriveSyncManager
 import com.bluewink.android.ui.theme.themeSwatchColor
 import com.bluewink.android.viewmodel.CarUiState
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -93,8 +104,11 @@ fun SettingsScreen(
     onUpdatePreferences: (TempUnit, DistanceUnit) -> Unit,
     onUpdateTheme: (AppTheme, DarkModePreference) -> Unit,
     onUpdateLicensePlate: (String) -> Unit = {},
-    onExportBackup: (String) -> Result<String> = { Result.failure(IllegalStateException()) },
-    onRestoreBackup: (String, String) -> Result<Unit> = { _, _ -> Result.failure(IllegalStateException()) },
+    onLinkGoogleDriveDb: (Uri, String) -> Unit = { _, _ -> },
+    onRestoreGoogleDriveDb: (Uri, String, String) -> Result<Unit> = { _, _, _ -> Result.failure(IllegalStateException()) },
+    onSyncCloudDriveNow: () -> Unit = {},
+    onSetCloudAutoSync: (Boolean) -> Unit = {},
+    onUnlinkCloudDrive: () -> Unit = {},
     onResetAll: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -113,68 +127,38 @@ fun SettingsScreen(
     var showPin by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf<String?>(null) }
     var confirmReset by remember { mutableStateOf(false) }
-    var backupMode by remember { mutableStateOf<String?>(null) } // "export" or "restore"
+    var backupMode by remember { mutableStateOf<String?>(null) } // "link" or "restore"
     var backupPassphrase by remember { mutableStateOf("") }
-    var pendingEncryptedExport by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingLinkPassphrase by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingRestoreUriString by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingRestoreContent by rememberSaveable { mutableStateOf<String?>(null) }
     var backupFeedback by remember { mutableStateOf<String?>(null) }
     var isProcessingBackup by remember { mutableStateOf(false) }
 
-    val createBackupLauncher = rememberLauncherForActivityResult(
+    val createDriveDbLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
-        val payload = pendingEncryptedExport
-        pendingEncryptedExport = null
-        if (uri == null || payload.isNullOrBlank()) return@rememberLauncherForActivityResult
-        scope.launch {
-            isProcessingBackup = true
-            val writeResult = withContext(Dispatchers.IO) {
-                runCatching {
-                    val out = context.contentResolver.openOutputStream(uri)
-                        ?: error("Unable to open backup destination")
-                    out.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-                }
-            }
-            isProcessingBackup = false
-            backupFeedback = if (writeResult.isSuccess) {
-                "Encrypted login backup saved!"
-            } else {
-                "Could not write backup file."
-            }
-        }
+        val pass = pendingLinkPassphrase
+        pendingLinkPassphrase = null
+        if (uri == null || pass.isNullOrBlank()) return@rememberLauncherForActivityResult
+        onLinkGoogleDriveDb(uri, pass)
     }
 
-    val openBackupLauncher = rememberLauncherForActivityResult(
+    val openDriveDbLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
             isProcessingBackup = true
-            val rawResult = withContext(Dispatchers.IO) {
-                runCatching {
-                    val stream = context.contentResolver.openInputStream(uri)
-                        ?: error("Unable to open selected file")
-                    stream.use { input ->
-                        val maxBytes = 256 * 1024
-                        val buf = ByteArray(maxBytes + 1)
-                        var total = 0
-                        while (total < buf.size) {
-                            val read = input.read(buf, total, buf.size - total)
-                            if (read <= 0) break
-                            total += read
-                        }
-                        require(total in 1..maxBytes) { "Backup file is empty or too large." }
-                        String(buf, 0, total, Charsets.UTF_8)
-                    }
-                }
-            }
+            val rawResult = CloudDriveSyncManager.readFromUri(context, uri)
             isProcessingBackup = false
             rawResult.onSuccess { raw ->
+                pendingRestoreUriString = uri.toString()
                 pendingRestoreContent = raw
                 backupPassphrase = ""
                 backupMode = "restore"
             }.onFailure {
-                backupFeedback = it.message ?: "Could not read selected backup file."
+                backupFeedback = it.message ?: "Could not read selected Google Drive database file."
             }
         }
     }
@@ -356,8 +340,8 @@ fun SettingsScreen(
                         pin = it
                         validationError = null
                     },
-                    label = { Text("Bluelink PIN (4-digit)") },
-                    supportingText = { Text("Required for lock, unlock, climate, and charging") },
+                    label = { Text("Bluelink PIN (optional)") },
+                    supportingText = { Text("Optional — only needed if your account requires a PIN for status/location") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     visualTransformation = if (showPin) VisualTransformation.None else PasswordVisualTransformation(),
@@ -461,20 +445,117 @@ fun SettingsScreen(
             }
         }
 
-        // Saved Login & Encrypted Backup Card
+        // Google Drive Encrypted Cloud Database Sync & Restore Card
+        val cloudSync = state.cloudSyncConfig
+        val isDriveLinked = cloudSync.driveFileUri.isNotBlank()
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
         ) {
             Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("SAVED LOGIN & BACKUP", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (isDriveLinked) Icons.Rounded.CloudDone else Icons.Rounded.CloudUpload,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text("GOOGLE DRIVE DATABASE", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                }
                 Text(
-                    text = "Your credentials stay encrypted locally across app updates. Save an AES-256 encrypted backup file to restore in 1 tap on any reinstall or new phone.",
+                    text = "Auto-save your encrypted login, trip history, mi/kWh stats, 12V health history, maintenance, and parking spots to a single Google Drive DB file — restore everything in 1 tap after any fresh install.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                backupFeedback?.let { msg ->
+
+                if (isDriveLinked) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = cloudSync.driveFileName.ifBlank { "bluewink_db.bwdb" },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val syncedTime = if (cloudSync.lastSyncedAtMs > 0L) {
+                                        runCatching {
+                                            DateTimeFormatter.ofLocalizedDateTime(FormatStyle.SHORT, FormatStyle.SHORT)
+                                                .withZone(ZoneId.systemDefault())
+                                                .format(Instant.ofEpochMilli(cloudSync.lastSyncedAtMs))
+                                        }.getOrDefault("")
+                                    } else {
+                                        ""
+                                    }
+                                    val statusText = listOfNotNull(
+                                        cloudSync.lastSyncStatus.takeIf { it.isNotBlank() },
+                                        syncedTime.takeIf { it.isNotBlank() },
+                                    ).joinToString(" • ")
+                                    if (statusText.isNotBlank()) {
+                                        Text(
+                                            text = statusText,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                if (state.isSyncingCloud) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                }
+                            }
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Auto-sync after trips & updates",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Switch(
+                                    checked = cloudSync.autoSyncEnabled,
+                                    onCheckedChange = onSetCloudAutoSync,
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onSyncCloudDriveNow,
+                                    enabled = !state.isSyncingCloud,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(Icons.Rounded.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Sync Now")
+                                }
+                                TextButton(onClick = onUnlinkCloudDrive) {
+                                    Text("Unlink")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val displayCloudMsg = backupFeedback ?: state.cloudSyncFeedback
+                displayCloudMsg?.let { msg ->
                     Text(
                         text = msg,
                         style = MaterialTheme.typography.bodySmall,
@@ -482,6 +563,7 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.primary,
                     )
                 }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -490,24 +572,26 @@ fun SettingsScreen(
                         onClick = {
                             backupPassphrase = ""
                             backupFeedback = null
-                            backupMode = "export"
+                            backupMode = "link"
                         },
+                        enabled = !state.isSyncingCloud && !isProcessingBackup,
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Backup")
+                        Text(if (isDriveLinked) "New Drive DB" else "Save to Drive")
                     }
                     OutlinedButton(
                         onClick = {
                             backupFeedback = null
-                            openBackupLauncher.launch(arrayOf("*/*"))
+                            openDriveDbLauncher.launch(arrayOf("*/*"))
                         },
+                        enabled = !state.isSyncingCloud && !isProcessingBackup,
                         modifier = Modifier.weight(1f),
                     ) {
                         Icon(Icons.Rounded.Upload, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Restore")
+                        Text("Restore DB")
                     }
                 }
             }
@@ -629,21 +713,22 @@ fun SettingsScreen(
     }
 
     if (backupMode != null) {
-        val isExport = backupMode == "export"
+        val isLink = backupMode == "link"
         AlertDialog(
             onDismissRequest = {
                 backupMode = null
                 backupPassphrase = ""
                 pendingRestoreContent = null
+                pendingRestoreUriString = null
             },
-            title = { Text(if (isExport) "Encrypt Login Backup" else "Restore Login Backup") },
+            title = { Text(if (isLink) "Save Database to Google Drive" else "Restore Database from Google Drive") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = if (isExport) {
-                            "Choose a passphrase (4+ chars) to encrypt your MyHyundai login, plate, themes, and watchdog settings."
+                        text = if (isLink) {
+                            "Choose a passphrase (4+ chars) to encrypt your full Bluewink database (login, trips, mi/kWh stats, 12V history, maintenance & parking). On the next screen, pick Google Drive to save & enable auto-sync."
                         } else {
-                            "Enter the passphrase you used when exporting this backup."
+                            "Enter your passphrase to restore all stats, trips, 12V history, login, and re-enable Google Drive auto-sync."
                         },
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -662,39 +747,38 @@ fun SettingsScreen(
                     enabled = backupPassphrase.length >= 4 && !isProcessingBackup,
                     onClick = {
                         val pass = backupPassphrase
-                        if (isExport) {
+                        if (isLink) {
                             backupMode = null
                             backupPassphrase = ""
-                            scope.launch {
-                                isProcessingBackup = true
-                                val encrypted = withContext(Dispatchers.Default) { onExportBackup(pass) }
-                                isProcessingBackup = false
-                                encrypted.onSuccess { payload ->
-                                    pendingEncryptedExport = payload
-                                    createBackupLauncher.launch("bluewink-backup.bwbackup")
-                                }.onFailure {
-                                    backupFeedback = it.message ?: "Encryption failed."
-                                }
-                            }
+                            pendingLinkPassphrase = pass
+                            createDriveDbLauncher.launch("bluewink_db.bwdb")
                         } else {
                             val raw = pendingRestoreContent.orEmpty()
+                            val uri = pendingRestoreUriString?.let { Uri.parse(it) }
                             backupMode = null
                             backupPassphrase = ""
                             pendingRestoreContent = null
+                            pendingRestoreUriString = null
                             scope.launch {
                                 isProcessingBackup = true
-                                val result = withContext(Dispatchers.Default) { onRestoreBackup(raw, pass) }
+                                val result = withContext(Dispatchers.Default) {
+                                    if (uri != null) {
+                                        onRestoreGoogleDriveDb(uri, raw, pass)
+                                    } else {
+                                        Result.failure(IllegalStateException("Missing file URI"))
+                                    }
+                                }
                                 isProcessingBackup = false
                                 result.onSuccess {
-                                    backupFeedback = "Credentials & settings restored!"
+                                    backupFeedback = "Restored login, trips, 12V history & re-linked Google Drive auto-sync!"
                                 }.onFailure {
-                                    backupFeedback = "Wrong passphrase or invalid backup file."
+                                    backupFeedback = "Wrong passphrase or invalid database file."
                                 }
                             }
                         }
                     },
                 ) {
-                    Text(if (isExport) "Save File" else "Restore")
+                    Text(if (isLink) "Pick Google Drive" else "Restore All")
                 }
             },
             dismissButton = {
@@ -703,6 +787,7 @@ fun SettingsScreen(
                         backupMode = null
                         backupPassphrase = ""
                         pendingRestoreContent = null
+                        pendingRestoreUriString = null
                     },
                 ) {
                     Text("Cancel")

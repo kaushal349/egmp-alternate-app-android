@@ -270,13 +270,13 @@ class EvInsightsAndPlannerTest {
             endedAtMs = 2_000L,
             distanceMiles = 30.0,
             startSoc = 80.0,
-            endSoc = 68.0, // 12% of 77.4 = 9.288 kWh -> ~3.23 mi/kWh
+            endSoc = 68.0, // 12% of ~73.92 usable kWh = 8.87 kWh -> ~3.38 mi/kWh
             settings = settings,
             deviceName = "IONIQ 5",
             pendingBluelinkSync = false,
         )
         assertNotNull(trip.efficiencyMiPerKwh)
-        assertEquals(3.23, trip.efficiencyMiPerKwh!!, 0.05)
+        assertEquals(3.38, trip.efficiencyMiPerKwh!!, 0.05)
         assertTrue((trip.gasSavingsUsd ?: 0.0) > 2.5)
 
         val summary = EvInsightsCalculator.summarizeTrips(listOf(trip))
@@ -319,13 +319,26 @@ class EvInsightsAndPlannerTest {
     }
 
     @Test
-    fun encryptsAndDecryptsCredentialBackupWithPassphrase() {
+    fun encryptsAndDecryptsFullDatabaseBackupWithTripsAnd12vStats() {
+        val sampleTrip = TripRecord(
+            id = "trip-1",
+            startedAtMs = 10_000L,
+            endedAtMs = 910_000L,
+            distanceMiles = 12.4,
+            startSoc = 80.0,
+            endSoc = 76.0,
+            efficiencyMiPerKwh = 4.5,
+            distanceSource = "GPS Path",
+            efficiencySource = "Drive Physics",
+        )
         val payload = BluewinkBackupPayload(
             config = AppConfig(
                 auth = AuthConfig(username = "driver@example.com", password = "secret", pin = "1234"),
                 licensePlate = "ABC1234",
                 theme = AppTheme.DIGITAL_TEAL,
             ),
+            tripHistory = listOf(sampleTrip),
+            twelveVoltHistory = listOf(TwelveVoltSample(10_000L, 84)),
         )
         val encrypted = CredentialBackupCrypto.encrypt(payload, "my-pass-2026")
         assertFalse(encrypted.contains("driver@example.com"))
@@ -336,6 +349,10 @@ class EvInsightsAndPlannerTest {
         assertEquals("1234", decrypted.config.auth.pin)
         assertEquals("ABC1234", decrypted.config.licensePlate)
         assertEquals(AppTheme.DIGITAL_TEAL, decrypted.config.theme)
+        assertEquals(1, decrypted.tripHistory.size)
+        assertEquals(4.5, decrypted.tripHistory.first().efficiencyMiPerKwh!!, 0.01)
+        assertEquals(1, decrypted.twelveVoltHistory.size)
+        assertEquals(84, decrypted.twelveVoltHistory.first().percent)
 
         val wrongPass = runCatching { CredentialBackupCrypto.decrypt(encrypted, "wrong-pass") }
         assertTrue(wrongPass.isFailure)

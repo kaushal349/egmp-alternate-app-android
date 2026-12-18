@@ -14,6 +14,7 @@ import com.bluewink.android.model.TwelveVoltSample
 import com.bluewink.android.model.WatchdogSettings
 import com.bluewink.android.parking.ParkingEventBus
 import com.bluewink.android.storage.BluewinkStorage
+import com.bluewink.android.storage.CloudDriveSyncManager
 import java.util.concurrent.TimeUnit
 
 object WatchdogScheduler {
@@ -131,6 +132,7 @@ class DriveStartSyncWorker(
                     startSoc = liveSoc ?: latestActive.startSoc,
                     startOdometer = if (liveOdo > 0) liveOdo else latestActive.startOdometer,
                     distanceUnit = config.distanceUnit,
+                    climateOnAtStart = status.climateOn,
                 ),
             )
             return Result.success()
@@ -144,6 +146,7 @@ class DriveStartSyncWorker(
                     startSoc = pendingTrip.startSoc ?: liveSoc,
                     startOdometer = if (pendingTrip.startOdometer > 0) pendingTrip.startOdometer else liveOdo,
                     startOdometerUnit = config.distanceUnit,
+                    climateOnAtStart = pendingTrip.climateOnAtStart ?: status.climateOn,
                 ),
             )
         }
@@ -263,6 +266,7 @@ class PostParkWatchdogWorker(
             WatchdogScheduler.cancelChargingMonitor(applicationContext)
         }
 
+        CloudDriveSyncManager.scheduleAutoSyncIfEnabled(applicationContext, delaySeconds = 6L)
         ParkingEventBus.notifyUpdated()
         return Result.success()
     }
@@ -341,6 +345,30 @@ class PostParkWatchdogWorker(
             osrmRoadMiles = osrmRoadMiles,
         )
 
+        // Apply time-integrated AC/Heat + fan speed energy + ambient weather adjustment
+        val adjustedPhysicsKwh = pending.physicsEnergyKwh?.let { basePhysics ->
+            val lat = pending.endLatitude ?: pending.startLatitude
+            val lon = pending.endLongitude ?: pending.startLongitude
+            val ambientTempC = if (lat != null && lon != null) {
+                AbrpRouteEngine.fetchAmbientTempCelsius(lat, lon)
+            } else {
+                null
+            }
+            val scaledBase = if (pending.distanceMiles > 0.25 && bestDistance > pending.distanceMiles * 1.15) {
+                basePhysics * (bestDistance / pending.distanceMiles)
+            } else {
+                basePhysics
+            }
+            EvPhysicsEnergyModel.applyHvacAndWeatherEnergy(
+                baseDrivePhysicsKwh = scaledBase,
+                durationMs = (pending.endedAtMs - pending.startedAtMs).coerceAtLeast(0L),
+                mode = settings.hvacMode,
+                fanSpeed = settings.hvacFanSpeed,
+                ambientTempCelsius = ambientTempC,
+                bluelinkClimateOn = pending.climateOnAtStart,
+            )
+        }
+
         val refined = EvInsightsCalculator.buildTripRecord(
             id = pending.id,
             startedAtMs = pending.startedAtMs,
@@ -359,6 +387,8 @@ class PostParkWatchdogWorker(
             endLongitude = pending.endLongitude,
             distanceSource = distanceSource,
             gpsPointsCount = pending.gpsPointsCount,
+            physicsEnergyKwh = adjustedPhysicsKwh,
+            climateOnAtStart = pending.climateOnAtStart,
         )
         storage.upsertTripRecord(refined)
     }
